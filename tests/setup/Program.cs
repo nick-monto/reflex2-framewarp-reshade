@@ -4,13 +4,13 @@ if (args.Contains("--baseline"))
 {
     if (typeof(Packages).Assembly.GetManifestResourceInfo("FrameWarp.addon64") is null)
         throw new Exception("Build this check with -p:ReleaseAddon=FrameWarp.addon64.");
-    var dir = Directory.CreateTempSubdirectory("FrameWarpChecks-").FullName;
+    var embeddedDir = Directory.CreateTempSubdirectory("FrameWarpChecks-").FullName;
     try
     {
-        await Packages.Addon(dir, Packages.Baseline, default);
+        await Packages.Addon(embeddedDir, Packages.Baseline, default);
         Console.WriteLine($"PASS embedded FrameWarp {Packages.Baseline.Tag}");
     }
-    finally { Packages.Clean(dir); }
+    finally { Packages.Clean(embeddedDir); }
     return;
 }
 
