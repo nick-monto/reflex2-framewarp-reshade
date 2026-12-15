@@ -62,6 +62,7 @@ For development, the following files beside the add-on enable additional diagnos
 
 | File | Purpose |
 |---|---|
+| `framewarp-probe.on` | Leave frames untouched and log resolved hooks, patched modules, tags, markers, camera/up-axis signals, back-buffer format and input path. |
 | `framewarp-trace.on` or `framewarp-presents.on` | Write frame or presentation timing to CSV. |
 | `framewarp-dump.on` or `framewarp-burst.on` | Capture warp buffers or a sequence of picture samples. |
 | `framewarp-hud.on` or `framewarp-hudseq.on` | Trace HUD rendering. The sequence can also write shaders. |

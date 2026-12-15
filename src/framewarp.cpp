@@ -1001,7 +1001,8 @@ static ComPtr<ID3D12Resource> texture(DXGI_FORMAT format, uint64_t width, uint32
 	return made;
 }
 
-static std::atomic<bool> g_on{true}, g_gave_up{false};
+static constexpr uint32_t NO_FRAME = 0xFFFFFFFFu;
+static std::atomic<bool> g_on{true}, g_gave_up{false}, g_probe{false};
 static base_cap::Limiter g_cap;
 static int g_cap_choice = 8000; // Menu preference, retained when the cap is off.
 // Whether the camera's going through the world (walking) is in the warp, or its turning alone.
@@ -1239,6 +1240,7 @@ static std::atomic<uint64_t> g_hud_pipes[2][4];
 static std::atomic<uint32_t> g_hud_pipes_made[2];
 static std::atomic<uint32_t> g_back_width{0}, g_back_height{0};
 static std::atomic<DXGI_FORMAT> g_hud_format{DXGI_FORMAT_UNKNOWN};
+static std::atomic<uint32_t> g_back_format{0};
 
 // Destination of the last pass. The intermediate scene and HUD can have a
 // different storage format. scRGB output needs a different compositor.
@@ -1253,6 +1255,35 @@ static DXGI_FORMAT hud_format(DXGI_FORMAT back)
 		return DXGI_FORMAT_R10G10B10A2_UNORM;
 	default:
 		return DXGI_FORMAT_UNKNOWN;
+	}
+}
+// The format the warp's picture and intermediate colour are written in.
+static DXGI_FORMAT warp_format(DXGI_FORMAT back)
+{
+	switch (back)
+	{
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+		return DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+		return DXGI_FORMAT_R10G10B10A2_UNORM;
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+		return DXGI_FORMAT_R16G16B16A16_FLOAT;
+	default:
+		return DXGI_FORMAT_UNKNOWN;
+	}
+}
+static const char *format_name(DXGI_FORMAT format)
+{
+	switch (format)
+	{
+	case DXGI_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
+	case DXGI_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return "B8G8R8A8_UNORM_SRGB";
+	case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM";
+	case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+	default: return "other";
 	}
 }
 static std::atomic<uint64_t> g_ui_copied{0}, g_ui_none{0}, g_ui_unsure{0};
@@ -1725,12 +1756,21 @@ static GetFeatureFunction *g_get_feature_function = nullptr;
 static SetMarker *g_reflex_set_marker = nullptr, *g_pcl_set_marker = nullptr;
 static GetRawInputDataFn *g_get_raw_input_data = nullptr;
 
-static std::atomic<uint32_t> g_presenting{0xFFFFFFFFu};
-static std::atomic<uint32_t> g_latest_camera{0xFFFFFFFFu};
-static std::atomic<uint64_t> g_cameras{0};
+static std::atomic<uint32_t> g_presenting{NO_FRAME};
+static std::atomic<uint32_t> g_latest_camera{NO_FRAME};
+static std::atomic<uint64_t> g_cameras{0}, g_camera_signals{0}, g_sim_markers{0}, g_present_markers{0}, g_raw_mouse_reports{0};
 static std::atomic<bool> g_sim_marker_seen{false}, g_present_marker_seen{false};
 static std::atomic<bool> g_camera_seen{false}, g_depth_tag_seen{false}, g_hudless_seen{false}, g_ui_tag_seen{false};
 static std::atomic<bool> g_marker_fallback_said{false}, g_present_fallback_said{false}, g_capabilities_said{false};
+
+// Present markers name the frame being presented. Without them, use the newest camera hand-off;
+// if neither is known yet, leave the previous present index alone.
+static uint32_t resolve_present_index(bool present_markers_seen, uint32_t marker_present, uint32_t latest_camera, uint32_t previous)
+{
+	if (present_markers_seen)
+		return marker_present;
+	return latest_camera != NO_FRAME ? latest_camera : previous;
+}
 
 // --- Drawing ahead -----------------------------------------------------------
 
@@ -2602,6 +2642,11 @@ static bool divert(uint8_t *target, size_t moved, void *ours, void **copy)
 static void install_game_adapter()
 {
 	detect_game_adapter();
+	if (g_probe.load(std::memory_order_relaxed))
+	{
+		say("Frame Warp probe: game-specific adapter hooks are off");
+		return;
+	}
 	if (!g_adapter.cyberpunk)
 	{
 		say("Frame Warp: no game-specific adapter for %ls: generic Streamline mode (no draw ahead, movement, controller look code, plane cameras or game shader HUD cover)",
@@ -2622,6 +2667,16 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 		sound = sound && std::isfinite(c.camera_right[i]) && std::isfinite(c.camera_up[i]) && std::isfinite(c.camera_fwd[i]);
 	const Axes axes = {vec(c.camera_right), vec(c.camera_up), vec(c.camera_fwd)};
 	sound = sound && std::fabs(dot(axes.fwd, axes.fwd) - 1) < 0.01 && std::fabs(dot(axes.right, axes.right) - 1) < 0.01 && c.orthographic_projection != 1;
+	if (sound)
+		g_camera_signals.fetch_add(1, std::memory_order_relaxed);
+	if (g_probe.load(std::memory_order_relaxed))
+	{
+		static std::atomic<bool> said{false};
+		if (!said.exchange(true, std::memory_order_relaxed))
+			say("Frame Warp probe: first camera constants (%s): right (%.4f, %.4f, %.4f), up (%.4f, %.4f, %.4f), fwd (%.4f, %.4f, %.4f), fov %.3f",
+				sound ? "valid" : "invalid", c.camera_right[0], c.camera_right[1], c.camera_right[2],
+				c.camera_up[0], c.camera_up[1], c.camera_up[2], c.camera_fwd[0], c.camera_fwd[1], c.camera_fwd[2], c.camera_fov);
+	}
 	const bool up_new = sound && g_world_up.observe(axes.up);
 	if (up_new)
 		say("Frame Warp: camera world up axis detected as %s", g_world_up.name());
@@ -2812,12 +2867,15 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 		if (one.type == sl::BUFFER_HUDLESS)
 		{
 			g_hudless_seen.store(true, std::memory_order_relaxed);
-			hudlook_tagged(list, native);
+			if (!g_probe.load(std::memory_order_relaxed))
+				hudlook_tagged(list, native);
 		}
 		if (one.type == sl::BUFFER_HUDLESS || one.type == sl::BUFFER_UI)
 		{
 			if (one.type == sl::BUFFER_UI)
 				g_ui_tag_seen.store(true, std::memory_order_relaxed);
+			if (g_probe.load(std::memory_order_relaxed))
+				continue;
 			EnterCriticalSection(&g_lock);
 			// (The game's own HUD layer, from a game that tags none: copied with the frame without the HUD.)
 			ID3D12Resource *with_hud = nullptr;
@@ -2873,7 +2931,7 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 static uint32_t on_evaluate_feature(uint32_t feature, const sl::FrameToken &token, const sl::BaseStructure **inputs, uint32_t count, void *list)
 {
 	const bool depth_feature = feature == sl::FEATURE_DLSS || feature == sl::FEATURE_DLSS_RR || feature == sl::FEATURE_DLSS_G;
-	if (depth_feature && list != nullptr && g_on.load() && !g_gave_up.load())
+	if (depth_feature && !g_probe.load(std::memory_order_relaxed) && list != nullptr && g_on.load() && !g_gave_up.load())
 	{
 		const uint32_t index = static_cast<uint32_t>(token);
 		EnterCriticalSection(&g_lock);
@@ -2891,7 +2949,8 @@ static uint32_t on_reflex_sleep(const sl::FrameToken &token)
 	// Credit any time Reflex already waited. Leave its queue management,
 	// settings and return value intact, including when the cap is disabled.
 	const uint32_t result = g_reflex_sleep.load()(token);
-	g_cap.pace(static_cast<uint32_t>(token), true, g_frequency.QuadPart);
+	if (!g_probe.load(std::memory_order_relaxed))
+		g_cap.pace(static_cast<uint32_t>(token), true, g_frequency.QuadPart);
 	return result;
 }
 
@@ -2900,8 +2959,11 @@ static void marked(uint32_t marker, const sl::FrameToken &token)
 	const uint32_t index = static_cast<uint32_t>(token);
 	if (marker == sl::MARKER_SIMULATION_START)
 	{
-		g_sim_marker_seen.store(true, std::memory_order_relaxed);
-		g_cap.pace(index, false, g_frequency.QuadPart);
+		g_sim_markers.fetch_add(1, std::memory_order_relaxed);
+		if (!g_sim_marker_seen.exchange(true, std::memory_order_acq_rel) && g_probe.load(std::memory_order_relaxed))
+			say("Frame Warp probe: simulation-start marker seen (token %u)", index);
+		if (!g_probe.load(std::memory_order_relaxed))
+			g_cap.pace(index, false, g_frequency.QuadPart);
 		const uint64_t now = now_us();
 		EnterCriticalSection(&g_lock);
 		Frame &frame = frame_for(index);
@@ -2915,8 +2977,10 @@ static void marked(uint32_t marker, const sl::FrameToken &token)
 	}
 	else if (marker == sl::MARKER_PRESENT_START)
 	{
-		g_present_marker_seen.store(true, std::memory_order_relaxed);
-		g_presenting.store(index, std::memory_order_relaxed);
+		g_present_markers.fetch_add(1, std::memory_order_relaxed);
+		g_presenting.store(index, std::memory_order_release);
+		if (!g_present_marker_seen.exchange(true, std::memory_order_acq_rel) && g_probe.load(std::memory_order_relaxed))
+			say("Frame Warp probe: present-start marker seen (token %u)", index);
 		static uint64_t counted = 0;
 		EnterCriticalSection(&g_lock);
 		Scene &scene = g_scenes[index & 3];
@@ -3027,6 +3091,8 @@ static uint32_t on_dlssg_set_options(const sl::ViewportHandle &viewport, const s
 	// (sl::DLSSGOptions: its mode comes first, 0 off, 1 on, 2 auto.)
 	uint32_t *const mode = reinterpret_cast<uint32_t *>(const_cast<char *>(reinterpret_cast<const char *>(&options)) + sizeof(sl::BaseStructure));
 	const uint32_t asked = *mode;
+	if (g_probe.load(std::memory_order_relaxed))
+		return g_dlssg_set_options(viewport, options);
 	const bool news = g_dlssg_asked.exchange(asked) != asked;
 	static std::atomic<int> passed{-1};
 	const int test = g_fg_test.load(std::memory_order_relaxed);
@@ -3236,10 +3302,15 @@ static UINT WINAPI on_get_raw_input_data(HRAWINPUT input, UINT command, LPVOID d
 	if (command == RID_INPUT && data != nullptr && result != static_cast<UINT>(-1) && result >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE))
 	{
 		const RAWINPUT *raw = static_cast<const RAWINPUT *>(data);
-		if (raw->header.dwType == RIM_TYPEMOUSE && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0)
+		if (raw->header.dwType == RIM_TYPEMOUSE)
 		{
-			g_mouse_x.fetch_add(raw->data.mouse.lLastX, std::memory_order_relaxed);
-			g_mouse_y.fetch_add(raw->data.mouse.lLastY, std::memory_order_relaxed);
+			if (g_raw_mouse_reports.fetch_add(1, std::memory_order_relaxed) == 0 && g_probe.load(std::memory_order_relaxed))
+				say("Frame Warp probe: input path: game reads mouse reports through GetRawInputData");
+			if ((raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0)
+			{
+				g_mouse_x.fetch_add(raw->data.mouse.lLastX, std::memory_order_relaxed);
+				g_mouse_y.fetch_add(raw->data.mouse.lLastY, std::memory_order_relaxed);
+			}
 		}
 	}
 	return result;
@@ -3362,7 +3433,9 @@ static void redirect_all()
 		if (module == nullptr || module == g_module || module == g_reshade_module || g_redirected_modules.count(reinterpret_cast<uintptr_t>(module)) != 0)
 			return;
 		g_redirected_modules.insert(reinterpret_cast<uintptr_t>(module));
+		const bool probe = g_probe.load(std::memory_order_relaxed);
 		const bool tweaks = g_adapter.cyberpunk && module_name != nullptr && _wcsicmp(module_name, L"cyber_engine_tweaks.asi") == 0;
+		char matched[256] = "";
 		for (size_t i = 0; i < IMPORT_COUNT; i++)
 		{
 			const auto &import = imports[i];
@@ -3389,10 +3462,17 @@ static void redirect_all()
 			{
 				ever_found[i] = true;
 				ever_missing[i] = false;
+				if (probe)
+				{
+					strcat_s(matched, sizeof(matched), matched[0] != 0 ? ", " : "");
+					strcat_s(matched, sizeof(matched), import.name);
+				}
 			}
 			else if (!ever_found[i])
 				ever_missing[i] = true;
 		}
+		if (matched[0] != 0)
+			say("Frame Warp probe: module %ls imports %s", module_name != nullptr ? module_name : L"<main>", matched);
 	};
 	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
 	bool saw_main = false;
@@ -3428,8 +3508,12 @@ static void redirect_all()
 	{
 		said_once = true;
 		said_state = state;
-		say("Frame Warp: the loaded modules' calls now pass through the add-on: %s%s%s", found[0] != 0 ? found : "none",
-			missing[0] != 0 ? "; not imported by any loaded module (no warp without them): " : "", missing);
+		if (g_probe.load(std::memory_order_relaxed))
+			say("Frame Warp probe: resolved hooks: %s%s%s", found[0] != 0 ? found : "none",
+				missing[0] != 0 ? "; not imported by any loaded module: " : "", missing);
+		else
+			say("Frame Warp: the loaded modules' calls now pass through the add-on: %s%s%s", found[0] != 0 ? found : "none",
+				missing[0] != 0 ? "; not imported by any loaded module (no warp without them): " : "", missing);
 	}
 	// (For the record only: the game's reads of an Xbox pad.)
 	for (const char *dll : {"xinput9_1_0.dll", "xinput1_4.dll", "xinput1_3.dll"})
@@ -5763,7 +5847,7 @@ static DWORD WINAPI over_thread(void *)
 			say("Frame Warp extra: %s is hooked into the game: no extra frames, the game would crash", breaker);
 		said_breaker = breaker;
 		const bool looking = g_freeze.load(std::memory_order_relaxed) || g_zoom_out.load(std::memory_order_relaxed) > 0.5f || g_black.load(std::memory_order_relaxed);
-		const int fps = breaker != nullptr || looking || g_fg_test.load(std::memory_order_relaxed) != 0 ? 0 : g_extra_fps.load();
+		const int fps = breaker != nullptr || looking || g_probe.load(std::memory_order_relaxed) || g_fg_test.load(std::memory_order_relaxed) != 0 ? 0 : g_extra_fps.load();
 		const HWND game = g_game_window.load();
 		// Only over the game while it is played: not off, not behind another window, not with ReShade's menu open (that is drawn on the game's own frames).
 		if (fps <= 0 || done == nullptr || !g_on.load() || g_gave_up.load() || g_menu_open.load() || game == nullptr || GetForegroundWindow() != GetAncestor(game, GA_ROOT) ||
@@ -6041,6 +6125,28 @@ static void line(uint64_t presents)
 			g_ui_tag_seen.load(std::memory_order_relaxed) ? "seen" : "none",
 			g_set_frame_camera != nullptr ? "on" : "off", g_set_frame_camera != nullptr && g_move.load() ? "on" : "off",
 			g_look_hooked ? "on" : "off", g_planes_hooked ? "on" : "off", views::tracking.load() ? "on" : "off");
+	if (g_probe.load(std::memory_order_relaxed))
+	{
+		const DXGI_FORMAT back_format = static_cast<DXGI_FORMAT>(g_back_format.load(std::memory_order_relaxed));
+		say("Frame Warp probe: presents %llu; back buffer %ux%u format %u (%s); camera constants %llu (%s), world up %s; "
+			"tags depth %s, HUDless %s, UI %s; markers simulation %llu%s, present %llu%s; "
+			"input GetRawInputData %s, RegisterRawInputDevices %s, %s, %llu mouse reports; warping off",
+			static_cast<unsigned long long>(presents), g_back_width.load(std::memory_order_relaxed), g_back_height.load(std::memory_order_relaxed),
+			static_cast<uint32_t>(back_format), format_name(back_format),
+			static_cast<unsigned long long>(g_camera_signals.load(std::memory_order_relaxed)),
+			g_camera_seen.load(std::memory_order_relaxed) ? "seen" : "none", g_world_up.name(),
+			g_depth_tag_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_hudless_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_ui_tag_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			static_cast<unsigned long long>(g_sim_markers.load(std::memory_order_relaxed)),
+			g_sim_marker_seen.load(std::memory_order_relaxed) ? "" : " (fallback sampled at camera)",
+			static_cast<unsigned long long>(g_present_markers.load(std::memory_order_relaxed)),
+			g_present_marker_seen.load(std::memory_order_relaxed) ? "" : " (fallback latest camera)",
+			g_get_raw_input_data != nullptr ? "hooked" : "none",
+			g_register_raw_input_devices != nullptr ? "hooked" : "none",
+			g_taken.load(std::memory_order_relaxed) ? "captured" : "left with game",
+			static_cast<unsigned long long>(g_raw_mouse_reports.load(std::memory_order_relaxed)));
+	}
 	if (const auto latency = latency_now(); latency.us)
 		say("Frame Warp turn latency: %.2f ms mouse movement to %s (warp %s)", latency.us / 1000.0, latency.flip ? "DXGI refresh" : "GPU completion", g_on.load() ? "on" : "off");
 	if (const int cap = g_cap.target.load())
@@ -6312,6 +6418,8 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 {
 	const uint64_t presents = g_presents.fetch_add(1, std::memory_order_relaxed) + 1;
 	line(presents);
+	if (g_probe.load(std::memory_order_relaxed))
+		return;
 
 	// F10: on and off.
 	static bool held = false;
@@ -6569,20 +6677,7 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 
 	const D3D12_RESOURCE_DESC desc = back->GetDesc();
 	// The picture is written by a compute pass: a format one can write that way, and copy to the buffer's.
-	DXGI_FORMAT written = DXGI_FORMAT_UNKNOWN;
-	switch (desc.Format)
-	{
-	case DXGI_FORMAT_R8G8B8A8_UNORM:
-	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-		written = DXGI_FORMAT_R8G8B8A8_UNORM;
-		break;
-	case DXGI_FORMAT_R10G10B10A2_UNORM:
-	case DXGI_FORMAT_R16G16B16A16_FLOAT:
-		written = desc.Format;
-		break;
-	default:
-		break;
-	}
+	const DXGI_FORMAT written = warp_format(desc.Format);
 	if (written == DXGI_FORMAT_UNKNOWN)
 	{
 		if (!g_said_format)
@@ -7169,7 +7264,7 @@ static bool bare_objects(const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT written)
 // laid on this picture if it has none in it.
 static void hud_last(reshade::api::command_queue *queue, reshade::api::swapchain *swapchain)
 {
-	if (queue == nullptr || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12)
+	if (g_probe.load(std::memory_order_relaxed) || queue == nullptr || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12)
 		return;
 	ID3D12Resource *back = reinterpret_cast<ID3D12Resource *>(swapchain->get_current_back_buffer().handle);
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
@@ -7921,18 +8016,17 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		return;
 	rec_flush();
 	// When the game began to simulate the frame being presented (once a frame).
-	if (!g_present_marker_seen.load(std::memory_order_relaxed))
+	const bool present_markers = g_present_marker_seen.load(std::memory_order_acquire);
+	const uint32_t latest_camera = g_latest_camera.load(std::memory_order_acquire);
+	const uint32_t marked_present = g_presenting.load(std::memory_order_acquire);
+	const uint32_t index = resolve_present_index(present_markers, marked_present, latest_camera, marked_present);
+	if (!present_markers && latest_camera != NO_FRAME)
 	{
-		const uint32_t latest = g_latest_camera.load(std::memory_order_acquire);
-		if (latest != 0xFFFFFFFFu)
-		{
-			g_presenting.store(latest, std::memory_order_relaxed);
-			if (!g_present_fallback_said.exchange(true, std::memory_order_relaxed))
-				say("Frame Warp: the game does not send present markers; presents are matched to the latest camera");
-		}
+		g_presenting.store(latest_camera, std::memory_order_release);
+		if (!g_present_fallback_said.exchange(true, std::memory_order_relaxed))
+			say("Frame Warp: the game does not send present markers; presents are matched to the latest camera");
 	}
-	static uint32_t last = 0xFFFFFFFFu;
-	const uint32_t index = g_presenting.load(std::memory_order_relaxed);
+	static uint32_t last = NO_FRAME;
 	spaced_2x::Picture picture;
 	g_signalled = false;
 	g_present_simulated_us = 0;
@@ -8094,14 +8188,15 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 	g_taken_now = false;
 	warp_at_present(queue, swapchain, picture);
 	// (A frame that was not warped is shown on the add-on's own layer as it is.)
-	if (!g_taken_now && g_extra_fps.load(std::memory_order_relaxed) > 0 && g_on.load() && !g_gave_up.load())
+	if (!g_probe.load(std::memory_order_relaxed) && !g_taken_now && g_extra_fps.load(std::memory_order_relaxed) > 0 && g_on.load() && !g_gave_up.load())
 		take_plain(queue, swapchain);
 	hud_last(queue, swapchain);
 	g_present_hudless.Reset();
 	g_present_ui.Reset();
 
 	// Not warped: the card is still asked when it has the frame done.
-	if (g_signalled || queue == nullptr || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12 || !own_objects())
+	if (g_probe.load(std::memory_order_relaxed) || g_signalled || queue == nullptr ||
+		swapchain->get_device()->get_api() != reshade::api::device_api::d3d12 || !own_objects())
 		return;
 	ID3D12CommandQueue *native_queue = reinterpret_cast<ID3D12CommandQueue *>(queue->get_native());
 	if (native_queue == nullptr)
@@ -8444,6 +8539,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 	g_latency_at.store(0);
 	g_back_width.store(desc.texture.width);
 	g_back_height.store(desc.texture.height);
+	g_back_format.store(static_cast<uint32_t>(desc.texture.format));
 	const DXGI_FORMAT format = hud_format(static_cast<DXGI_FORMAT>(desc.texture.format));
 	if (g_hud_format.exchange(format) != format)
 	{
@@ -8484,6 +8580,11 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		return false;
 	g_reshade_module = reshade_module;
 	detect_game_adapter();
+	if (GetFileAttributesW(beside(L"framewarp-probe.on").c_str()) != INVALID_FILE_ATTRIBUTES)
+	{
+		g_probe.store(true);
+		say("Frame Warp: probe mode is on (framewarp-probe.on): frames are left as the game made them; signals and resolved hooks are logged");
+	}
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
@@ -8535,13 +8636,20 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	if (reshade::get_config_value(nullptr, "FrameWarp", "FrameGenMult", mult))
 		g_fg_mult.store(mult >= 2 && mult <= FG_MULT_MOST ? mult : 0);
 	load_fg_timing();
+	if (g_probe.load(std::memory_order_relaxed))
+	{
+		g_cap.target.store(0);
+		g_extra_fps.store(0);
+		g_fg_test.store(0);
+	}
 	reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
 	static bool started = false;
 	if (!started)
 	{
 		started = true;
-		if (const HANDLE thread = CreateThread(nullptr, 0, over_thread, nullptr, 0, nullptr))
-			CloseHandle(thread);
+		if (!g_probe.load(std::memory_order_relaxed))
+			if (const HANDLE thread = CreateThread(nullptr, 0, over_thread, nullptr, 0, nullptr))
+				CloseHandle(thread);
 	}
 	if (GetFileAttributesW(beside(L"framewarp-presents.on").c_str()) != INVALID_FILE_ATTRIBUTES)
 	{
@@ -8588,9 +8696,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::reset_command_list>(seq_reset);
 		say("Frame Warp: a record of a few frames' steps is wanted (framewarp-hudseq.on): it is made when framewarp-hudseq.go is put next to the add-on");
 	}
-	g_hud_swap = g_adapter.cyberpunk && GetFileAttributesW(beside(L"framewarp-gamecover.off").c_str()) == INVALID_FILE_ATTRIBUTES;
+	g_hud_swap = !g_probe.load(std::memory_order_relaxed) && g_adapter.cyberpunk &&
+		GetFileAttributesW(beside(L"framewarp-gamecover.off").c_str()) == INVALID_FILE_ATTRIBUTES;
 	g_game_cover.store(g_hud_swap);
-	if (g_adapter.cyberpunk)
+	if (g_adapter.cyberpunk && !g_probe.load(std::memory_order_relaxed))
 	{
 		// The game's own HUD shader pair and its captured coverage are Cyberpunk-specific.
 		reshade::register_event<reshade::addon_event::create_pipeline>(hud_pipeline_wanted);
@@ -8604,7 +8713,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 	install_game_adapter();
 	load_viewmodel_distance(true);
 	load_ahead();
-	start_mouse();
+	if (!g_probe.load(std::memory_order_relaxed))
+		start_mouse();
 	return true;
 }
 

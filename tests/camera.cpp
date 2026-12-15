@@ -21,6 +21,7 @@ static bool test_get_timing(int &value)
 #include "spaced_2x_tests.h"
 #include "orientation_tests.h"
 #include "generic_tests.h"
+#include "probe_tests.h"
 using namespace views;
 static uintptr_t passthrough(uint8_t *,uint8_t *out){return uintptr_t(out);}
 static void *copy_camera(void *frame,void *cam)
@@ -55,6 +56,7 @@ int main(int argc, char **argv)
 	test_spaced_2x();
 	test_turn_latency();
 	test_generic_streamline();
+	test_probe_fallbacks_and_formats();
 	if (argc == 2 && strcmp(argv[1], "--bench") == 0)
 		cap_tests::bench();
 	g_set_frame_camera=copy_camera;
