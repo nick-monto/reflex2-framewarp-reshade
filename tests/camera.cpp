@@ -19,6 +19,8 @@ static bool test_get_timing(int &value)
 #include "hud.h"
 #include "base_cap_tests.h"
 #include "spaced_2x_tests.h"
+#include "orientation_tests.h"
+#include "generic_tests.h"
 using namespace views;
 static uintptr_t passthrough(uint8_t *,uint8_t *out){return uintptr_t(out);}
 static void *copy_camera(void *frame,void *cam)
@@ -40,7 +42,9 @@ int main(int argc, char **argv)
 		load_movement();
 		assert(g_move.load() == (saved == 1));
 	}
-	assert(strstr(DESCRIPTION, "DLSS FRAME GENERATION IS ON IN CYBERPUNK"));
+	assert(strstr(DESCRIPTION, "ENABLE DLSS") && strstr(DESCRIPTION, "Cyberpunk 2077"));
+	puts("PASS generic add-on description names DLSS and the Cyberpunk-specific switch");
+	test_orientation();
 	assert(g_fg_test.load() == 0);
 	puts("PASS Movement defaults off, honours saved choices and resets on missing key; in-game Frame Generation reminder");
 	InitializeCriticalSection(&g_lock);
@@ -50,6 +54,7 @@ int main(int argc, char **argv)
 	cap_tests::run();
 	test_spaced_2x();
 	test_turn_latency();
+	test_generic_streamline();
 	if (argc == 2 && strcmp(argv[1], "--bench") == 0)
 		cap_tests::bench();
 	g_set_frame_camera=copy_camera;

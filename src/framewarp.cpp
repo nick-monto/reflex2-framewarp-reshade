@@ -86,6 +86,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -97,12 +98,47 @@
 #include <vector>
 
 #include "latewarp.h"
+#include "orientation.h"
 #include "base_cap.h"
 #include "pc_latency.h"
 #include "spaced_2x.h"
 #pragma comment(lib, "gdi32.lib")
 
 using Microsoft::WRL::ComPtr;
+
+// --- Game adapter -------------------------------------------------------------
+
+// Everything in the core works from Streamline and the swap chain. A game
+// adapter only adds signals the game does not give Streamline: its camera
+// hand-over, look code, renderer cameras and exact HUD shaders.
+struct GameAdapterInfo
+{
+	const char *name;
+	bool cyberpunk;
+};
+static GameAdapterInfo g_adapter = {"generic Streamline", false};
+
+static const wchar_t *main_module_name()
+{
+	static wchar_t path[MAX_PATH] = {};
+	static const wchar_t *name = L"";
+	if (path[0] == 0)
+	{
+		const DWORD count = GetModuleFileNameW(nullptr, path, MAX_PATH);
+		if (count != 0 && count < MAX_PATH)
+		{
+			const wchar_t *slash = wcsrchr(path, L'\\');
+			name = slash != nullptr ? slash + 1 : path;
+		}
+	}
+	return name;
+}
+
+static void detect_game_adapter()
+{
+	const wchar_t *const name = main_module_name();
+	g_adapter = _wcsicmp(name, L"Cyberpunk2077.exe") == 0 ? GameAdapterInfo{"Cyberpunk 2077", true} : GameAdapterInfo{"generic Streamline", false};
+}
 
 // --- Streamline's structures, as its headers (2.x) lay them out ------------
 
@@ -205,7 +241,7 @@ static_assert(offsetof(sl::Resource, state) == 64, "sl::Resource");
 
 // --- Time, log, trace ---------------------------------------------------------
 
-static HMODULE g_module = nullptr;
+static HMODULE g_module = nullptr, g_reshade_module = nullptr;
 static LARGE_INTEGER g_frequency, g_started;
 static CRITICAL_SECTION g_trace_lock;
 static FILE *g_trace = nullptr;
@@ -697,116 +733,6 @@ static void start_mouse()
 		return;
 	}
 	say("Frame Warp: the game has not registered for the mouse's raw input yet; it is taken over when it does");
-}
-
-// --- What is known of each frame ---------------------------------------------
-
-struct Vec3
-{
-	double x, y, z;
-};
-
-static Vec3 vec(const float *v)
-{
-	return {v[0], v[1], v[2]};
-}
-static double dot(const Vec3 &a, const Vec3 &b)
-{
-	return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-// A camera's three directions in the world (the world's Z is up).
-struct Axes
-{
-	Vec3 right, up, fwd;
-};
-
-// `part` of the way from camera `a` to camera `b`, which are not far apart.
-static Axes partway(const Axes &a, const Axes &b, double part)
-{
-	const double rest = 1.0 - part;
-	const auto unit = [](const Vec3 &v) {
-		const double length = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-		return Vec3{v.x / length, v.y / length, v.z / length};
-	};
-	const auto less = [](const Vec3 &v, const Vec3 &along) {
-		const double by = v.x * along.x + v.y * along.y + v.z * along.z;
-		return Vec3{v.x - along.x * by, v.y - along.y * by, v.z - along.z * by};
-	};
-	Axes mid;
-	const auto mix = [&](const Vec3 &u, const Vec3 &v) { return Vec3{u.x * rest + v.x * part, u.y * rest + v.y * part, u.z * rest + v.z * part}; };
-	mid.fwd = unit(mix(a.fwd, b.fwd));
-	mid.right = unit(less(mix(a.right, b.right), mid.fwd));
-	mid.up = unit(less(less(mix(a.up, b.up), mid.fwd), mid.right));
-	return mid;
-}
-
-// The camera turned by `heading` about the world's up and then by `pitch`
-// about its own right (radians; the heading is atan2(fwd.y, fwd.x), the
-// pitch asin(fwd.z)).
-static Axes turned(const Axes &a, double heading, double pitch)
-{
-	const double c = std::cos(heading), s = std::sin(heading);
-	const auto about_up = [&](const Vec3 &v) { return Vec3{v.x * c - v.y * s, v.x * s + v.y * c, v.z}; };
-	const Vec3 right = about_up(a.right), up = about_up(a.up), fwd = about_up(a.fwd);
-	const double cp = std::cos(pitch), sp = std::sin(pitch);
-	return {right, {up.x * cp - fwd.x * sp, up.y * cp - fwd.y * sp, up.z * cp - fwd.z * sp},
-		{fwd.x * cp + up.x * sp, fwd.y * cp + up.y * sp, fwd.z * cp + up.z * sp}};
-}
-
-static double heading_of(const Vec3 &fwd)
-{
-	return std::atan2(fwd.y, fwd.x);
-}
-static double pitch_of(const Vec3 &fwd)
-{
-	return std::asin(std::clamp(fwd.z, -1.0, 1.0));
-}
-static double wrapped(double angle)
-{
-	const double pi = 3.14159265358979323846;
-	while (angle > pi)
-		angle -= 2 * pi;
-	while (angle < -pi)
-		angle += 2 * pi;
-	return angle;
-}
-static double between(const Vec3 &a, const Vec3 &b)
-{
-	return std::acos(std::clamp(dot(a, b), -1.0, 1.0));
-}
-
-// World to view for a camera at the origin (the warp turns, it does not
-// move, so both cameras are put there): rows are the world's axes, columns
-// the camera's right, up and forward.
-static void world_to_view(const Axes &a, float out[16])
-{
-	const float m[16] = {
-		static_cast<float>(a.right.x), static_cast<float>(a.up.x), static_cast<float>(a.fwd.x), 0,
-		static_cast<float>(a.right.y), static_cast<float>(a.up.y), static_cast<float>(a.fwd.y), 0,
-		static_cast<float>(a.right.z), static_cast<float>(a.up.z), static_cast<float>(a.fwd.z), 0,
-		0, 0, 0, 1};
-	memcpy(out, m, sizeof(m));
-}
-
-// The same for a camera that stands `at` from where the world is counted from.
-static void world_to_view_at(const Axes &a, const double at[3], float out[16])
-{
-	world_to_view(a, out);
-	out[12] = static_cast<float>(-(at[0] * a.right.x + at[1] * a.right.y + at[2] * a.right.z));
-	out[13] = static_cast<float>(-(at[0] * a.up.x + at[1] * a.up.y + at[2] * a.up.z));
-	out[14] = static_cast<float>(-(at[0] * a.fwd.x + at[1] * a.fwd.y + at[2] * a.fwd.z));
-}
-
-// From one place to another, if that is a step: not nothing (a tenth of a millimetre) and not a jump (a metre).
-static bool stepped(const double from[3], const double to[3], double out[3])
-{
-	const double step[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
-	const double far_off = std::sqrt(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
-	const bool is = far_off > 1e-4 && far_off < 1.0;
-	for (int i = 0; i < 3; i++)
-		out[i] = is ? step[i] : 0.0;
-	return is;
 }
 
 // A check of the camera's place and of the matrices built from it: the game
@@ -1800,7 +1726,11 @@ static SetMarker *g_reflex_set_marker = nullptr, *g_pcl_set_marker = nullptr;
 static GetRawInputDataFn *g_get_raw_input_data = nullptr;
 
 static std::atomic<uint32_t> g_presenting{0xFFFFFFFFu};
+static std::atomic<uint32_t> g_latest_camera{0xFFFFFFFFu};
 static std::atomic<uint64_t> g_cameras{0};
+static std::atomic<bool> g_sim_marker_seen{false}, g_present_marker_seen{false};
+static std::atomic<bool> g_camera_seen{false}, g_depth_tag_seen{false}, g_hudless_seen{false}, g_ui_tag_seen{false};
+static std::atomic<bool> g_marker_fallback_said{false}, g_present_fallback_said{false}, g_capabilities_said{false};
 
 // --- Drawing ahead -----------------------------------------------------------
 
@@ -2667,163 +2597,21 @@ static bool divert(uint8_t *target, size_t moved, void *ours, void **copy)
 	return written;
 }
 
-// The game's function is found by its first instructions (once in the whole
-// program, or it is left alone), and made to begin with a jump to ours; ours
-// calls a copy of those instructions that jumps back into the rest.
-static void hook_frame_camera()
-{
-	static bool tried = false;
-	if (tried)
-		return;
-	tried = true;
-	static const uint8_t first[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0xD9, 0x48, 0x81, 0xC1, 0x30, 0x03, 0x00, 0x00, 0xE8};
-	static const uint8_t after[] = {0x48, 0x8B, 0x93, 0xB8, 0x06, 0x00, 0x00, 0x48, 0x85, 0xD2};
-	const size_t whole = sizeof(first) + 4 + sizeof(after), moved = 16;
-	const auto base = reinterpret_cast<uint8_t *>(GetModuleHandleW(nullptr));
-	const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-		return;
-	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
-	const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(nt);
-	uint8_t *target = nullptr;
-	int found = 0;
-	for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++, section++)
-	{
-		if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || section->Misc.VirtualSize < whole)
-			continue;
-		uint8_t *const begin = base + section->VirtualAddress, *const end = begin + section->Misc.VirtualSize - whole;
-		for (uint8_t *at = begin; at <= end; at++)
-		{
-			at = static_cast<uint8_t *>(memchr(at, first[0], end - at + 1));
-			if (at == nullptr)
-				break;
-			if (memcmp(at, first, sizeof(first)) == 0 && memcmp(at + sizeof(first) + 4, after, sizeof(after)) == 0)
-			{
-				target = at;
-				found++;
-			}
-		}
-	}
-	if (found != 1)
-	{
-		say("Frame Warp: this game's hand-over of its camera is not known (%d places like Cyberpunk 2077's): no drawing ahead", found);
-		return;
-	}
-	const bool written = divert(target, moved, reinterpret_cast<void *>(&on_set_frame_camera), reinterpret_cast<void **>(&g_set_frame_camera));
-	say("Frame Warp: the game's hand-over of its camera to the frame it draws (Cyberpunk 2077's, at +0x%llX) %s", static_cast<unsigned long long>(target - base),
-		written ? "now passes through the add-on: frames can be drawn ahead (framewarp-ahead.txt)" : "could not be changed: no drawing ahead");
-}
+#include "cyberpunk_adapter.h"
 
-// The look code is found the same way, by how it begins (up to its first call), and listened to.
-static void hook_look_turn()
+static void install_game_adapter()
 {
-	static bool tried = false;
-	if (tried)
-		return;
-	tried = true;
-	static const uint8_t first[] = {
-		0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x55, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
-		0x6C, 0x24, 0x98, 0x48, 0x81, 0xEC, 0x68, 0x01, 0x00, 0x00, 0x44, 0x0F, 0x29, 0x9C, 0x24, 0x00, 0x01, 0x00, 0x00, 0x4C, 0x8B, 0xE2,
-		0x44, 0x0F, 0x29, 0xA4, 0x24, 0xF0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xF1, 0x44, 0x0F, 0x29, 0xAC, 0x24, 0xE0, 0x00, 0x00, 0x00, 0xE8};
-	const size_t moved = 16;
-	const auto base = reinterpret_cast<uint8_t *>(GetModuleHandleW(nullptr));
-	const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-		return;
-	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
-	const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(nt);
-	uint8_t *target = nullptr;
-	int found = 0;
-	for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++, section++)
+	detect_game_adapter();
+	if (!g_adapter.cyberpunk)
 	{
-		if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || section->Misc.VirtualSize < sizeof(first))
-			continue;
-		uint8_t *const begin = base + section->VirtualAddress, *const end = begin + section->Misc.VirtualSize - sizeof(first);
-		for (uint8_t *at = begin; at <= end; at++)
-		{
-			at = static_cast<uint8_t *>(memchr(at, first[0], end - at + 1));
-			if (at == nullptr)
-				break;
-			if (memcmp(at, first, sizeof(first)) == 0)
-			{
-				target = at;
-				found++;
-			}
-		}
-	}
-	if (found != 1)
-	{
-		say("Frame Warp: this game's look code is not known (%d places like Cyberpunk 2077's): what the mouse turns is worked out from the camera", found);
+		say("Frame Warp: no game-specific adapter for %ls: generic Streamline mode (no draw ahead, movement, controller look code, plane cameras or game shader HUD cover)",
+			main_module_name());
 		return;
 	}
-	g_look_hooked = divert(target, moved, reinterpret_cast<void *>(&on_look_turn), reinterpret_cast<void **>(&g_look_turn));
-	say("Frame Warp: the game's look code (Cyberpunk 2077's, at +0x%llX) %s", static_cast<unsigned long long>(target - base),
-		g_look_hooked ? "now passes through the add-on: what the mouse turns, and by how much, is taken from it" : "could not be changed: that is worked out from the camera");
-}
-
-// Where in the program something that begins like this is, and in how many places.
-static uint8_t *find_code(const uint8_t *first, size_t size, int &found)
-{
-	found = 0;
-	const auto base = reinterpret_cast<uint8_t *>(GetModuleHandleW(nullptr));
-	const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-		return nullptr;
-	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
-	const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(nt);
-	uint8_t *target = nullptr;
-	for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++, section++)
-	{
-		if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || section->Misc.VirtualSize < size)
-			continue;
-		uint8_t *const begin = base + section->VirtualAddress, *const end = begin + section->Misc.VirtualSize - size;
-		for (uint8_t *at = begin; at <= end; at++)
-		{
-			at = static_cast<uint8_t *>(memchr(at, first[0], end - at + 1));
-			if (at == nullptr)
-				break;
-			if (memcmp(at, first, size) == 0)
-			{
-				target = at;
-				found++;
-			}
-		}
-	}
-	return target;
-}
-
-// The maker of the planes' cameras and the camera's own update, found by how they begin: the first passes through
-// the add-on from here on, the second is only called.
-static void hook_plane_cameras()
-{
-	static bool tried = false;
-	if (tried)
-		return;
-	tried = true;
-	static const uint8_t maker[] = {
-		0x48, 0x8B, 0xC4, 0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48,
-		0x8D, 0xA8, 0xF8, 0xF6, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xC8, 0x09, 0x00, 0x00, 0x0F, 0x29, 0x70, 0xA8, 0x4D, 0x8D, 0xA0, 0xE0, 0x00, 0x00, 0x00};
-	static const uint8_t update[] = {
-		0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x10, 0x57, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00, 0x41, 0x0F, 0x29, 0x73, 0xE8, 0x4C, 0x8D, 0x49, 0x40,
-		0x41, 0x0F, 0x29, 0x7B, 0xD8, 0x4C, 0x8D, 0x41, 0x44, 0x45, 0x0F, 0x29, 0x43, 0xC8, 0x49, 0x8D, 0x43, 0x08, 0x45, 0x0F, 0x29, 0x4B, 0xB8, 0x48};
-	const auto base = reinterpret_cast<uint8_t *>(GetModuleHandleW(nullptr));
-	int found = 0, found_update = 0;
-	uint8_t *const target = find_code(maker, sizeof(maker), found), *const camera_update = find_code(update, sizeof(update), found_update);
-	if (found != 1)
-	{
-		say("Frame Warp: this game's maker of its planes' cameras is not known (%d places like Cyberpunk 2077's)", found);
-		return;
-	}
-	if (found_update == 1)
-		g_camera_update = reinterpret_cast<CameraUpdate *>(camera_update);
-	g_planes_hooked = divert(target, 15, reinterpret_cast<void *>(&on_plane_cameras), reinterpret_cast<void **>(&g_plane_cameras));
-	if (!g_planes_hooked)
-		g_camera_update = nullptr;
-	say("Frame Warp: the maker of the game's planes' cameras (Cyberpunk 2077's, at +0x%llX) %s; the camera's own update (at +0x%llX) %s", static_cast<unsigned long long>(target - base),
-		g_planes_hooked ? "now passes through the add-on" : "could not be changed",
-		static_cast<unsigned long long>(found_update == 1 ? camera_update - base : 0),
-		g_camera_update != nullptr ? "is known: the gun is drawn with the game's own camera in a frame drawn ahead" :
-			"is not known: the gun is left as it is");
+	install_cyberpunk_adapter();
+	say("Frame Warp: game adapter: Cyberpunk 2077 (camera hand-over %s, look code %s, plane cameras %s, native cameras %s)",
+		g_set_frame_camera != nullptr ? "on" : "off", g_look_hooked ? "on" : "off", g_planes_hooked ? "on" : "off",
+		views::tracking.load() ? "on" : "off");
 }
 
 static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &token, const sl::ViewportHandle &viewport)
@@ -2834,8 +2622,33 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 		sound = sound && std::isfinite(c.camera_right[i]) && std::isfinite(c.camera_up[i]) && std::isfinite(c.camera_fwd[i]);
 	const Axes axes = {vec(c.camera_right), vec(c.camera_up), vec(c.camera_fwd)};
 	sound = sound && std::fabs(dot(axes.fwd, axes.fwd) - 1) < 0.01 && std::fabs(dot(axes.right, axes.right) - 1) < 0.01 && c.orthographic_projection != 1;
+	const bool up_new = sound && g_world_up.observe(axes.up);
+	if (up_new)
+		say("Frame Warp: camera world up axis detected as %s", g_world_up.name());
+	const bool fallback_mouse = sound && !g_sim_marker_seen.load(std::memory_order_relaxed);
+	if (fallback_mouse && !g_marker_fallback_said.exchange(true, std::memory_order_relaxed))
+		say("Frame Warp: the game does not send simulation-start markers; frame input is sampled at camera hand-over");
 	EnterCriticalSection(&g_lock);
+	if (up_new)
+	{
+		// Any sensitivity learned around the previous axis is not reusable.
+		g_axis[0] = Axis{};
+		g_axis[1] = Axis{};
+		g_checks[0] = g_checks[1] = Checks{};
+		g_built = Built{};
+	}
 	Frame &frame = frame_for(index);
+	g_latest_camera.store(index, std::memory_order_release);
+	g_camera_seen.store(true, std::memory_order_relaxed);
+	if (fallback_mouse && !frame.has_mouse)
+	{
+		frame.mouse[0] = g_mouse_x.load(std::memory_order_relaxed);
+		frame.mouse[1] = g_mouse_y.load(std::memory_order_relaxed);
+		frame.game_took = g_game_took.load(std::memory_order_acquire);
+		frame.taken = g_taken.load(std::memory_order_relaxed);
+		frame.simulated_us = now_us();
+		frame.has_mouse = true;
+	}
 	frame.has_camera = sound;
 	frame.axes = axes;
 	memcpy(frame.view_to_clip, c.camera_view_to_clip, sizeof(frame.view_to_clip));
@@ -2955,12 +2768,13 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 	{
 		const double counts[2] = {static_cast<double>(frame.mouse[0] - before.mouse[0]), static_cast<double>(frame.mouse[1] - before.mouse[1])};
 		// (The game's own cameras: without what the two frames were drawn ahead by.)
+		const Vec3 up = g_world_up.get();
 		const double led[2] = {frame.lead[0] - before.lead[0], frame.lead[1] - before.lead[1]};
-		measured(0, counts[0], wrapped(heading_of(axes.fwd) - heading_of(before.axes.fwd) - led[0]));
-		measured(1, counts[1], pitch_of(axes.fwd) - pitch_of(before.axes.fwd) - led[1]);
+		measured(0, counts[0], wrapped(yaw_between(before.axes, axes, up) - led[0]));
+		measured(1, counts[1], pitch_between(before.axes, axes, up) - led[1]);
 		if (g_axis[0].known && g_axis[1].known && (counts[0] != 0 || counts[1] != 0))
 		{
-			const Axes told = turned(before.axes, g_axis[0].per_count * counts[0] + led[0], g_axis[1].per_count * counts[1] + led[1]);
+			const Axes told = turned_about(before.axes, up, g_axis[0].per_count * counts[0] + led[0], g_axis[1].per_count * counts[1] + led[1]);
 			const double off = std::max(between(told.fwd, axes.fwd), between(told.right, axes.right));
 			g_built.count++;
 			g_built.off_sum += off;
@@ -2996,9 +2810,14 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 				say("Frame Warp: the game tags buffer type %u as nothing", one.type);
 		}
 		if (one.type == sl::BUFFER_HUDLESS)
+		{
+			g_hudless_seen.store(true, std::memory_order_relaxed);
 			hudlook_tagged(list, native);
+		}
 		if (one.type == sl::BUFFER_HUDLESS || one.type == sl::BUFFER_UI)
 		{
+			if (one.type == sl::BUFFER_UI)
+				g_ui_tag_seen.store(true, std::memory_order_relaxed);
 			EnterCriticalSection(&g_lock);
 			// (The game's own HUD layer, from a game that tags none: copied with the frame without the HUD.)
 			ID3D12Resource *with_hud = nullptr;
@@ -3042,6 +2861,7 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 			tag.state = tags[i].resource->state;
 			tag.size[0] = tags[i].extent.width;
 			tag.size[1] = tags[i].extent.height;
+			g_depth_tag_seen.store(true, std::memory_order_relaxed);
 		}
 		EnterCriticalSection(&g_lock);
 		g_depth_tag = tag;
@@ -3052,7 +2872,8 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 
 static uint32_t on_evaluate_feature(uint32_t feature, const sl::FrameToken &token, const sl::BaseStructure **inputs, uint32_t count, void *list)
 {
-	if ((feature == sl::FEATURE_DLSS || feature == sl::FEATURE_DLSS_RR) && list != nullptr && g_on.load() && !g_gave_up.load())
+	const bool depth_feature = feature == sl::FEATURE_DLSS || feature == sl::FEATURE_DLSS_RR || feature == sl::FEATURE_DLSS_G;
+	if (depth_feature && list != nullptr && g_on.load() && !g_gave_up.load())
 	{
 		const uint32_t index = static_cast<uint32_t>(token);
 		EnterCriticalSection(&g_lock);
@@ -3079,6 +2900,7 @@ static void marked(uint32_t marker, const sl::FrameToken &token)
 	const uint32_t index = static_cast<uint32_t>(token);
 	if (marker == sl::MARKER_SIMULATION_START)
 	{
+		g_sim_marker_seen.store(true, std::memory_order_relaxed);
 		g_cap.pace(index, false, g_frequency.QuadPart);
 		const uint64_t now = now_us();
 		EnterCriticalSection(&g_lock);
@@ -3093,6 +2915,7 @@ static void marked(uint32_t marker, const sl::FrameToken &token)
 	}
 	else if (marker == sl::MARKER_PRESENT_START)
 	{
+		g_present_marker_seen.store(true, std::memory_order_relaxed);
 		g_presenting.store(index, std::memory_order_relaxed);
 		static uint64_t counted = 0;
 		EnterCriticalSection(&g_lock);
@@ -3494,13 +3317,12 @@ static void *redirect(HMODULE module, const char *dll, const char *name, void *o
 	return nullptr;
 }
 
-static bool g_redirected = false;
+static std::mutex g_redirect_lock;
+static std::unordered_set<uintptr_t> g_redirected_modules;
 
 static void redirect_all()
 {
-	if (g_redirected)
-		return;
-	g_redirected = true;
+	std::lock_guard<std::mutex> hold(g_redirect_lock);
 	const HMODULE game = GetModuleHandleW(nullptr);
 	const struct
 	{
@@ -3515,26 +3337,100 @@ static void redirect_all()
 		{"sl.interposer.dll", "slIsFeatureSupported", reinterpret_cast<void **>(&g_is_feature_supported), reinterpret_cast<void *>(&on_is_feature_supported)},
 		{"sl.interposer.dll", "slIsFeatureLoaded", reinterpret_cast<void **>(&g_is_feature_loaded), reinterpret_cast<void *>(&on_is_feature_loaded)},
 		{"sl.interposer.dll", "slSetFeatureLoaded", reinterpret_cast<void **>(&g_set_feature_loaded), reinterpret_cast<void *>(&on_set_feature_loaded)},
+		{"sl.interposer.dll", "slPCLSetMarker", reinterpret_cast<void **>(&g_pcl_set_marker), reinterpret_cast<void *>(&on_pcl_set_marker)},
+		{"sl.interposer.dll", "slReflexSetMarker", reinterpret_cast<void **>(&g_reflex_set_marker), reinterpret_cast<void *>(&on_reflex_set_marker)},
 		{"USER32.dll", "GetRawInputData", reinterpret_cast<void **>(&g_get_raw_input_data), reinterpret_cast<void *>(&on_get_raw_input_data)},
 		{"USER32.dll", "RegisterRawInputDevices", reinterpret_cast<void **>(&g_register_raw_input_devices),
 			reinterpret_cast<void *>(&on_register_raw_input_devices)},
 	};
-	char found[512] = "", missing[512] = "";
-	for (const auto &import : imports)
-	{
-		// (The real function is known before the entry points at ours: another thread may be calling.)
-		void *before = redirect(game, import.dll, import.name, nullptr);
-		if (before != nullptr)
+	constexpr size_t IMPORT_COUNT = sizeof(imports) / sizeof(imports[0]);
+	// The real functions are known before any entry points at ours: another thread may be calling.
+	const auto patch_one = [&](HMODULE module, const auto &import) {
+		void *before = redirect(module, import.dll, import.name, nullptr);
+		if (before == nullptr)
+			return false;
+		if (before != import.ours)
 		{
-			*import.real = before;
-			redirect(game, import.dll, import.name, import.ours);
+			if (*import.real == nullptr)
+				*import.real = before;
+			redirect(module, import.dll, import.name, import.ours);
 		}
-		char *list = before != nullptr ? found : missing;
-		strcat_s(list, 512, list[0] != 0 ? ", " : "");
-		strcat_s(list, 512, import.name);
+		return true;
+	};
+	static bool ever_found[IMPORT_COUNT] = {}, ever_missing[IMPORT_COUNT] = {};
+	const auto patch_module = [&](HMODULE module, const wchar_t *module_name) {
+		if (module == nullptr || module == g_module || module == g_reshade_module || g_redirected_modules.count(reinterpret_cast<uintptr_t>(module)) != 0)
+			return;
+		g_redirected_modules.insert(reinterpret_cast<uintptr_t>(module));
+		const bool tweaks = g_adapter.cyberpunk && module_name != nullptr && _wcsicmp(module_name, L"cyber_engine_tweaks.asi") == 0;
+		for (size_t i = 0; i < IMPORT_COUNT; i++)
+		{
+			const auto &import = imports[i];
+			bool found = false;
+			if (tweaks && strcmp(import.name, "GetRawInputData") == 0)
+			{
+				void *before = redirect(module, import.dll, import.name, nullptr);
+				if (before != nullptr)
+				{
+					found = true;
+					if (before != reinterpret_cast<void *>(&on_others_get_raw_input_data))
+					{
+						if (g_others_get_raw_input_data == nullptr)
+							g_others_get_raw_input_data = reinterpret_cast<GetRawInputDataFn *>(before);
+						redirect(module, import.dll, import.name, reinterpret_cast<void *>(&on_others_get_raw_input_data));
+						if (!ever_found[i])
+							say("Frame Warp: Cyber Engine Tweaks reads the mouse's reports too: it is given the add-on's as well");
+					}
+				}
+			}
+			else if (!tweaks)
+				found = patch_one(module, import);
+			if (found)
+			{
+				ever_found[i] = true;
+				ever_missing[i] = false;
+			}
+			else if (!ever_found[i])
+				ever_missing[i] = true;
+		}
+	};
+	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+	bool saw_main = false;
+	if (snapshot != INVALID_HANDLE_VALUE)
+	{
+		MODULEENTRY32W entry = {sizeof(entry)};
+		for (BOOL more = Module32FirstW(snapshot, &entry); more; more = Module32NextW(snapshot, &entry))
+		{
+			saw_main = saw_main || entry.hModule == game;
+			patch_module(entry.hModule, entry.szModule);
+		}
+		CloseHandle(snapshot);
 	}
-	say("Frame Warp: the game's calls now pass through the add-on: %s%s%s", found[0] != 0 ? found : "none",
-		missing[0] != 0 ? "; not imported by the game (no warp without them): " : "", missing);
+	if (!saw_main)
+		patch_module(game, main_module_name());
+	static char found[512] = "", missing[512] = "";
+	static uint32_t said_state = 0;
+	static bool said_once = false;
+	uint32_t state = 0;
+	found[0] = missing[0] = 0;
+	for (size_t i = 0; i < IMPORT_COUNT; i++)
+	{
+		char *list = ever_found[i] ? found : missing;
+		if (ever_found[i])
+			state |= 1u << i;
+		if (ever_found[i] || ever_missing[i])
+		{
+			strcat_s(list, 512, list[0] != 0 ? ", " : "");
+			strcat_s(list, 512, imports[i].name);
+		}
+	}
+	if (!said_once || said_state != state)
+	{
+		said_once = true;
+		said_state = state;
+		say("Frame Warp: the loaded modules' calls now pass through the add-on: %s%s%s", found[0] != 0 ? found : "none",
+			missing[0] != 0 ? "; not imported by any loaded module (no warp without them): " : "", missing);
+	}
 	// (For the record only: the game's reads of an Xbox pad.)
 	for (const char *dll : {"xinput9_1_0.dll", "xinput1_4.dll", "xinput1_3.dll"})
 	{
@@ -3544,16 +3440,6 @@ static void redirect_all()
 			g_xinput_get_state = reinterpret_cast<XInputGetStateFn *>(before);
 			redirect(game, dll, "XInputGetState", reinterpret_cast<void *>(&on_xinput_get_state));
 			say("Frame Warp: the game's reads of an Xbox pad pass through the add-on too (%s), for the record", dll);
-		}
-	}
-	if (const HMODULE tweaks = GetModuleHandleW(L"cyber_engine_tweaks.asi"))
-	{
-		void *before = redirect(tweaks, "USER32.dll", "GetRawInputData", nullptr);
-		if (before != nullptr)
-		{
-			g_others_get_raw_input_data = reinterpret_cast<GetRawInputDataFn *>(before);
-			redirect(tweaks, "USER32.dll", "GetRawInputData", reinterpret_cast<void *>(&on_others_get_raw_input_data));
-			say("Frame Warp: Cyber Engine Tweaks reads the mouse's reports too: it is given the add-on's as well");
 		}
 	}
 }
@@ -4779,12 +4665,12 @@ static bool aim_again(Own &own, uint64_t now, uint64_t *selected = nullptr)
 		used = report_to_aim_by(newest, own.took, now, own.earlier_us, own.floor_us);
 		const Arrived &latest = g_arrived[used % ARRIVED];
 		const double counts[2] = {static_cast<double>(latest.sum_x - own.base[0]), static_cast<double>(latest.sum_y - own.base[1])};
-		const double steepest = 1.4, pitch = pitch_of(own.axes.fwd), game_pitch = pitch - own.lead[1];
 		turn[0] = own.per_count[0] * counts[0] + sticked[0] - own.lead[0];
 		turn[1] = own.per_count[1] * counts[1] + sticked[1];
-		turn[1] = (std::fabs(game_pitch) < steepest ? std::clamp(game_pitch + turn[1], -steepest, steepest) : game_pitch) - pitch;
+		const Vec3 up = g_world_up.get();
+		turn[1] = clamp_turn_pitch(own.axes, up, own.lead[1], turn[1], 1.4);
 	}
-	const Axes target = turned(own.axes, turn[0], turn[1]);
+	const Axes target = turned_about(own.axes, g_world_up.get(), turn[0], turn[1]);
 	// (Too far: the cameras stay as they were written at the present.)
 	if (!(between(own.axes.fwd, target.fwd) < 0.6))
 		return false;
@@ -6141,6 +6027,20 @@ static void line(uint64_t presents)
 	if (now - g_last_line_us < 5000000)
 		return;
 	const double seconds = (now - g_last_line_us) / 1e6;
+	if (!g_capabilities_said.exchange(true, std::memory_order_relaxed))
+		say("Frame Warp capabilities: adapter %s; camera constants %s; depth tags %s; markers simulation %s%s, present %s%s; raw input %s; HUD tags hudless %s, ui %s; "
+			"draw ahead %s; movement %s; controller look code %s; plane cameras %s; native cameras %s",
+			g_adapter.name, g_camera_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_depth_tag_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_sim_marker_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_sim_marker_seen.load(std::memory_order_relaxed) ? "" : " (sampled at camera)",
+			g_present_marker_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_present_marker_seen.load(std::memory_order_relaxed) ? "" : " (latest camera)",
+			g_taken.load(std::memory_order_relaxed) ? "raw captured" : "as game reads",
+			g_hudless_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_ui_tag_seen.load(std::memory_order_relaxed) ? "seen" : "none",
+			g_set_frame_camera != nullptr ? "on" : "off", g_set_frame_camera != nullptr && g_move.load() ? "on" : "off",
+			g_look_hooked ? "on" : "off", g_planes_hooked ? "on" : "off", views::tracking.load() ? "on" : "off");
 	if (const auto latency = latency_now(); latency.us)
 		say("Frame Warp turn latency: %.2f ms mouse movement to %s (warp %s)", latency.us / 1000.0, latency.flip ? "DXGI refresh" : "GPU completion", g_on.load() ? "on" : "off");
 	if (const int cap = g_cap.target.load())
@@ -6633,15 +6533,15 @@ static void warp_at_present(reshade::api::command_queue *queue, reshade::api::sw
 		return;
 	}
 	// The pitch stops short of straight up and down, as the game's does.
-	const double steepest = 1.4, pitch = pitch_of(frame.axes.fwd), game_pitch = pitch - lead[1];
+	const Vec3 up = g_world_up.get();
 	double turn[2] = {per_count[0] * counts[0] + sticked[0] - lead[0], per_count[1] * counts[1] + sticked[1]};
-	turn[1] = (std::fabs(game_pitch) < steepest ? std::clamp(game_pitch + turn[1], -steepest, steepest) : game_pitch) - pitch;
+	turn[1] = clamp_turn_pitch(frame.axes, up, lead[1], turn[1], 1.4);
 	if (testing)
 	{
 		turn[0] = 0.003;
 		turn[1] = 0;
 	}
-	const Axes target = turned(frame.axes, turn[0], turn[1]);
+	const Axes target = turned_about(frame.axes, up, turn[0], turn[1]);
 	const double angle = between(from.fwd, target.fwd);
 	if (!frozen && !(angle < 0.6))
 	{
@@ -8021,6 +7921,16 @@ static void on_present_inner(reshade::api::command_queue *queue, reshade::api::s
 		return;
 	rec_flush();
 	// When the game began to simulate the frame being presented (once a frame).
+	if (!g_present_marker_seen.load(std::memory_order_relaxed))
+	{
+		const uint32_t latest = g_latest_camera.load(std::memory_order_acquire);
+		if (latest != 0xFFFFFFFFu)
+		{
+			g_presenting.store(latest, std::memory_order_relaxed);
+			if (!g_present_fallback_said.exchange(true, std::memory_order_relaxed))
+				say("Frame Warp: the game does not send present markers; presents are matched to the latest camera");
+		}
+	}
 	static uint32_t last = 0xFFFFFFFFu;
 	const uint32_t index = g_presenting.load(std::memory_order_relaxed);
 	spaced_2x::Picture picture;
@@ -8378,7 +8288,8 @@ static void draw_settings(reshade::api::effect_runtime *)
 		reshade::set_config_value(nullptr, "FrameWarp", "FrameGen", fg);
 		say("Frame Warp: the experiment with frame generation is set to %d (menu)", fg);
 	}
-	tip("Keep DLSS Frame Generation ON in Cyberpunk. This optional switch enables generated frames under the warp. Extra frames are off while it is on.");
+	tip(g_adapter.cyberpunk ? "Keep DLSS Frame Generation ON in Cyberpunk. This optional switch enables generated frames under the warp. Extra frames are off while it is on."
+		: "Enable DLSS Frame Generation in the game for the experiment. Extra frames are off while it is on.");
 	if (g_hud_rebuilt.load() == 2)
 		ImGui::TextUnformatted("HUD: dxcompiler.dll and dxil.dll are missing (see the README).");
 	if (generate)
@@ -8524,6 +8435,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 {
 	if (g_over_window.load() != nullptr && static_cast<HWND>(swapchain->get_hwnd()) == g_over_window.load())
 		return;
+	redirect_all();
 	reshade::api::device *device = swapchain->get_device();
 	const reshade::api::resource_desc desc = device->get_resource_desc(swapchain->get_current_back_buffer());
 	g_game_window.store(static_cast<HWND>(swapchain->get_hwnd()));
@@ -8561,8 +8473,8 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool)
 
 extern "C" __declspec(dllexport) const char *NAME = "Frame Warp";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-	"MAKE SURE DLSS FRAME GENERATION IS ON IN CYBERPUNK'S GRAPHICS SETTINGS.\n"
-	"Enable DLSS too. The Frame generation checkbox below is optional. F10 toggles NVIDIA Reflex 2 Frame Warp.";
+	"ENABLE DLSS IN THE GAME'S GRAPHICS SETTINGS.\n"
+	"Cyberpunk 2077 also needs DLSS Frame Generation on. F10 toggles NVIDIA Reflex 2 Frame Warp.";
 
 // ReShade calls these each time it loads and unloads its add-ons; the
 // module itself stays (the game holds functions of ours).
@@ -8570,6 +8482,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 {
 	if (!reshade::register_addon(addon_module, reshade_module))
 		return false;
+	g_reshade_module = reshade_module;
+	detect_game_adapter();
 	reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
 	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
@@ -8674,21 +8588,22 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 		reshade::register_event<reshade::addon_event::reset_command_list>(seq_reset);
 		say("Frame Warp: a record of a few frames' steps is wanted (framewarp-hudseq.on): it is made when framewarp-hudseq.go is put next to the add-on");
 	}
-	g_hud_swap = GetFileAttributesW(beside(L"framewarp-gamecover.off").c_str()) == INVALID_FILE_ATTRIBUTES;
+	g_hud_swap = g_adapter.cyberpunk && GetFileAttributesW(beside(L"framewarp-gamecover.off").c_str()) == INVALID_FILE_ATTRIBUTES;
 	g_game_cover.store(g_hud_swap);
-	reshade::register_event<reshade::addon_event::create_pipeline>(hud_pipeline_wanted);
-	reshade::register_event<reshade::addon_event::init_pipeline>(hud_pipeline_made);
-	reshade::register_event<reshade::addon_event::bind_pipeline>(ui_pipeline_bound);
-	reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ui_draw_indirect);
-	reshade::register_event<reshade::addon_event::barrier>(ui_barrier);
-	reshade::register_event<reshade::addon_event::reset_command_list>(ui_list_reset);
+	if (g_adapter.cyberpunk)
+	{
+		// The game's own HUD shader pair and its captured coverage are Cyberpunk-specific.
+		reshade::register_event<reshade::addon_event::create_pipeline>(hud_pipeline_wanted);
+		reshade::register_event<reshade::addon_event::init_pipeline>(hud_pipeline_made);
+		reshade::register_event<reshade::addon_event::bind_pipeline>(ui_pipeline_bound);
+		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(ui_draw_indirect);
+		reshade::register_event<reshade::addon_event::barrier>(ui_barrier);
+		reshade::register_event<reshade::addon_event::reset_command_list>(ui_list_reset);
+	}
 	redirect_all();
-	hook_frame_camera();
+	install_game_adapter();
 	load_viewmodel_distance(true);
 	load_ahead();
-	views::install();
-	hook_look_turn();
-	hook_plane_cameras();
 	start_mouse();
 	return true;
 }
