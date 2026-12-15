@@ -19,18 +19,23 @@ For a visual check, pass a full path to a test game folder as the sole argument 
 
 ## Packaging a release
 
-1. Build and test the C++ add-on. Use the SHA-256 of the **exact file to publish** for `Packages.Baseline`, keep the previous release hash in `Setup.Legacy`, and update the project version and README links. Local rebuilds can have different hashes.
-2. Bundle this same add-on into the installer. For v0.6.0 the release build uses the following commands.
+Windows GitHub Actions runs the C++ tests and installer compile checks for pushes to `main` and pull requests. Pushing a `vX.Y.Z` tag runs the release workflow. Before tagging, update `<Version>` in `FrameWarp-Setup.csproj` and the release links in README and the linked guides.
+
+The release workflow rebuilds and tests the add-on, computes the SHA-256 of that exact `FrameWarp.addon64`, and passes it to setup as `BaselineTag` and `BaselineHash`. It builds the setup EXE with the matching embedded add-on, checks the embedded baseline, packages the manual ZIP, writes `SHA256SUMS.txt`, and creates a draft release with the standalone add-on, manual ZIP, setup EXE and optional `00-FrameWarp-NGX-Compat.addon64` helper. Keep the defaults in `installer/Baseline.props` and the previous hashes in `Setup.Legacy` current for local builds.
+
+To reproduce the package locally:
 
 ```powershell
+$tag = "v0.6.0"
 $addon = (Resolve-Path build/FrameWarp.addon64).Path
-dotnet publish installer -c Release -o build/publish "-p:ReleaseAddon=$addon" -p:RuntimeFrameworkVersion=10.0.16 -warnaserror
-dotnet build tests/setup -c Release "-p:ReleaseAddon=$addon" -warnaserror
+$hash = (Get-FileHash $addon -Algorithm SHA256).Hash.ToLowerInvariant()
+dotnet publish installer -c Release -o build/publish "-p:ReleaseAddon=$addon" "-p:BaselineTag=$tag" "-p:BaselineHash=$hash" -p:RuntimeFrameworkVersion=10.0.16 -warnaserror
+dotnet build tests/setup -c Release "-p:ReleaseAddon=$addon" "-p:BaselineTag=$tag" "-p:BaselineHash=$hash" -warnaserror
+dotnet run -c Release --no-build --project tests/setup -- --baseline
 dotnet run -c Release --no-build --project tests/setup -- --lifecycle
 ```
 
-3. Publish the standalone add-on, manual ZIP and setup EXE together. The ZIP contains the add-on, README, licence, linked guides, the two download scripts and their file filter. Publish the optional `00-FrameWarp-NGX-Compat.addon64` helper separately. Leave it out of the installer and ZIP. Keep game files, third-party add-ons, dependency archives and test data out of the release.
-4. Compare the published digests and test a download from the release. Setup checks the embedded add-on against its pinned SHA-256 and uses GitHub's asset digest for newer stable versions. A missing or malformed release falls back to the pinned version. The bundled build can upgrade known older releases without a network connection when all dependencies are already verified. It refuses to overwrite an unrecognised or potentially newer add-on.
+The manual ZIP contains the add-on, README, licence, linked guides, the two download scripts and their file filter. Keep the optional helper out of the installer and ZIP, and keep game files, third-party add-ons, dependency archives and test data out of the release. Compare the draft digests and test a download before publishing. Setup checks the embedded add-on against its pinned SHA-256 and uses GitHub's asset digest for newer stable versions; a missing or malformed release falls back to the pinned version. The bundled build can upgrade known older releases without a network connection when all dependencies are already verified, and refuses to overwrite an unrecognised or potentially newer add-on.
 
 ## File handling
 

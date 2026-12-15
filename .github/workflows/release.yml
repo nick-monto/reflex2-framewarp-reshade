@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      DOTNET_RUNTIME_VERSION: '10.0.16'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Enable Git LFS
+        run: git lfs install
+
+      - name: Cache build dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: deps
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/fetch-deps.bat') }}
+
+      - name: Validate release tag
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "release.yml requires a vX.Y.Z tag; got '$tag'."
+          }
+          $csproj = Get-Content installer/FrameWarp-Setup.csproj -Raw
+          $versionMatch = [regex]::Match($csproj, '<Version>\s*([^<]+?)\s*</Version>')
+          if (-not $versionMatch.Success) { throw "Could not read <Version> from installer/FrameWarp-Setup.csproj." }
+          $version = $versionMatch.Groups[1].Value
+          if ($version -ne $tag.Substring(1)) {
+            throw "Tag $tag does not match installer version '$version'."
+          }
+
+      - name: Build add-on
+        shell: cmd
+        run: build.bat
+
+      - name: Build NGX compatibility helper
+        shell: cmd
+        run: build.bat --ngx-compat
+
+      - name: Build HUD rebuild test
+        shell: cmd
+        run: tools\build.bat
+
+      - name: Run camera and warp tests
+        shell: cmd
+        run: tests\run.bat
+
+      - name: Build installer and setup checks
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $addon = (Resolve-Path build/FrameWarp.addon64).Path
+          $hash = (Get-FileHash -LiteralPath $addon -Algorithm SHA256).Hash.ToLowerInvariant()
+          $props = Get-Content installer/Baseline.props -Raw
+          $match = [regex]::Match($props, '<BaselineHash\b[^>]*>\s*([0-9a-f]{64})\s*</BaselineHash>')
+          if (-not $match.Success) { throw "Could not read the default BaselineHash from installer/Baseline.props." }
+          $previous = $match.Groups[1].Value
+
+          $baselineArgs = @(
+            "-p:BaselineTag=$tag",
+            "-p:BaselineHash=$hash",
+            "-p:PreviousBaselineHash=$previous"
+          )
+          dotnet publish installer -c Release -o build/publish "-p:ReleaseAddon=$addon" "-p:RuntimeFrameworkVersion=$env:DOTNET_RUNTIME_VERSION" @baselineArgs -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/setup -c Release "-p:ReleaseAddon=$addon" @baselineArgs -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath build/publish/FrameWarp-Setup.exe)) {
+            throw "FrameWarp-Setup.exe was not published."
+          }
+          dotnet run -c Release --no-build --project tests/setup -- --baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package manual ZIP and checksums
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "build/manual"
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path "$stage/docs", "$stage/scripts" -Force | Out-Null
+          Copy-Item build/FrameWarp.addon64 "$stage/"
+          Copy-Item README.md, LICENSE "$stage/"
+          Copy-Item docs/manual-install.md, docs/advanced.md, docs/base-fps.md "$stage/docs/"
+          Copy-Item scripts/get-frame-warp-file.cmd, scripts/get-shader-compiler.cmd, scripts/frame-warp-file.txt "$stage/scripts/"
+
+          $zip = "build/FrameWarp-$tag.zip"
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
+
+          $check = "build/zipcheck"
+          if (Test-Path -LiteralPath $check) { Remove-Item -LiteralPath $check -Recurse -Force }
+          Expand-Archive -LiteralPath $zip -DestinationPath $check
+          foreach ($required in @(
+            "FrameWarp.addon64", "README.md", "LICENSE",
+            "docs/manual-install.md", "docs/advanced.md", "docs/base-fps.md",
+            "scripts/get-frame-warp-file.cmd", "scripts/get-shader-compiler.cmd", "scripts/frame-warp-file.txt"
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $check $required))) {
+              throw "Manual ZIP is missing $required"
+            }
+          }
+          Remove-Item -LiteralPath $check -Recurse -Force
+
+          $assets = @(
+            "build/FrameWarp.addon64",
+            $zip,
+            "build/publish/FrameWarp-Setup.exe",
+            "build/00-FrameWarp-NGX-Compat.addon64"
+          )
+          $lines = foreach ($path in $assets) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing release asset $path" }
+            $name = Split-Path $path -Leaf
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Set-Content -LiteralPath build/SHA256SUMS.txt -Encoding ascii
+
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $releases = gh release list --limit 100 --json tagName,isDraft | ConvertFrom-Json
+          $existing = $releases | Where-Object { $_.tagName -eq $tag } | Select-Object -First 1
+          if ($existing) {
+            if (-not $existing.isDraft) { throw "Release $tag is already published." }
+            gh release delete $tag --yes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $ghArgs = @(
+            $tag,
+            "build/FrameWarp.addon64",
+            "build/FrameWarp-$tag.zip",
+            "build/publish/FrameWarp-Setup.exe",
+            "build/00-FrameWarp-NGX-Compat.addon64",
+            "build/SHA256SUMS.txt",
+            "--draft",
+            "--title", "FrameWarp $tag",
+            "--generate-notes"
+          )
+          gh release create @ghArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

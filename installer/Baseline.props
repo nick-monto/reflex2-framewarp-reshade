@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <!-- Local-build defaults. The release workflow overrides these from the tag and built add-on. -->
+    <BaselineTag Condition="'$(BaselineTag)' == ''">v0.6.0</BaselineTag>
+    <BaselineHash Condition="'$(BaselineHash)' == ''">b01a21ef6b5b3c5bb42eff6f1fc20a3a997dc2310ebe7a95d07f652a23d85c3c</BaselineHash>
+    <PreviousBaselineHash Condition="'$(PreviousBaselineHash)' == ''">b01a21ef6b5b3c5bb42eff6f1fc20a3a997dc2310ebe7a95d07f652a23d85c3c</PreviousBaselineHash>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="FrameWarpBaselineTag" Value="$(BaselineTag)" />
+    <AssemblyMetadata Include="FrameWarpBaselineHash" Value="$(BaselineHash)" />
+    <AssemblyMetadata Include="FrameWarpPreviousBaselineHash" Value="$(PreviousBaselineHash)" />
+  </ItemGroup>
+</Project>

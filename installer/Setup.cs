@@ -11,6 +11,7 @@ internal sealed class Setup
     static readonly string[] Files = [Locations.Runtime, "dxgi.dll", "dxcompiler.dll", "dxil.dll", AddonName];
     static readonly string[] Legacy = [
         Baseline.Hash,
+        PreviousBaselineHash,
         // The HDR, counter and frame-generation previews distributed before 0.6.0.
         "072a6bd148b71cb220da0c08a454e3afe620aef075b1756a2bfd8c4e12c7aa81",
         "10ea59146ef88c42abfee920d5a6a94b18bc4ff77ed0bcc131a7338bb198582c",

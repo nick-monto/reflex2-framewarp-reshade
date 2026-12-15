@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,7 +18,10 @@ internal static class Packages
     internal const string ShadeHash = "0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7";
     internal const string DxcHash = "518cca724267f5d89e1ab5610b70cdcb29311ed65bb9f20ce956f451e7245238";
     internal const string DxilHash = "5f85c590a2580c261c8969d1667b8ffeb9bd4bb4e983e067ec880ae4e7039b85";
-    internal static readonly Release Baseline = new("v0.6.0", "b01a21ef6b5b3c5bb42eff6f1fc20a3a997dc2310ebe7a95d07f652a23d85c3c");
+    static string Meta(string key) =>
+        typeof(Packages).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == key).Value!;
+    internal static readonly Release Baseline = new(Meta("FrameWarpBaselineTag"), Meta("FrameWarpBaselineHash"));
+    internal static readonly string PreviousBaselineHash = Meta("FrameWarpPreviousBaselineHash");
     const string Repo = "chasmlol/reflex2-framewarp-reshade";
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(4) };
     static Packages() => Http.DefaultRequestHeaders.UserAgent.ParseAdd("FrameWarp-Setup/" + Baseline.Tag[1..]);
