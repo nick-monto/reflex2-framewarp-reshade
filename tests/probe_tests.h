@@ -2,9 +2,33 @@
 #include <cassert>
 #include <cstdio>
 
+static uint32_t passthrough_tag_for_frame(const sl::FrameToken &, const sl::ViewportHandle &, const sl::ResourceTag *, uint32_t, void *)
+{
+	return 23;
+}
+
 // Offline checks for the signals a probe/heuristic sees on games without adapters.
 static void test_probe_fallbacks_and_formats()
 {
+	// Dynamic Streamline lookup stores the real entry point and returns our hook; unknown names pass through.
+	SetConstants *const saved_constants = g_set_constants;
+	SetTagForFrame *const saved_tag_for_frame = g_set_tag_for_frame;
+	g_set_constants = nullptr;
+	g_set_tag_for_frame = nullptr;
+	const FARPROC fake_constants = reinterpret_cast<FARPROC>(&passthrough_constants);
+	const FARPROC fake_tag_for_frame = reinterpret_cast<FARPROC>(&passthrough_tag_for_frame);
+	assert(streamline_dynamic_hook("slSetConstants", fake_constants) == reinterpret_cast<FARPROC>(&on_set_constants));
+	assert(reinterpret_cast<void *>(g_set_constants) == reinterpret_cast<void *>(fake_constants));
+	assert(streamline_dynamic_hook("slSetTagForFrame", fake_tag_for_frame) == reinterpret_cast<FARPROC>(&on_set_tag_for_frame));
+	assert(reinterpret_cast<void *>(g_set_tag_for_frame) == reinterpret_cast<void *>(fake_tag_for_frame));
+	assert(streamline_dynamic_hook("unrelatedFunction", fake_constants) == fake_constants);
+	// Streamline's frame-based tag API forwards through the same tag handling.
+	g_set_tag_for_frame = passthrough_tag_for_frame;
+	cap_tests::Token token;
+	sl::ViewportHandle viewport = {};
+	assert(on_set_tag_for_frame(token, viewport, nullptr, 0, nullptr) == 23);
+	g_set_tag_for_frame = saved_tag_for_frame;
+	g_set_constants = saved_constants;
 	// Present markers win over the latest camera hand-off.
 	assert(resolve_present_index(true, 12, 13, 13) == 12);
 	assert(resolve_present_index(true, 15, 16, 14) == 15);

@@ -1742,19 +1742,23 @@ static void seq_write()
 
 using SetConstants = uint32_t(const sl::Constants &, const sl::FrameToken &, const sl::ViewportHandle &);
 using SetTag = uint32_t(const sl::ViewportHandle &, const sl::ResourceTag *, uint32_t, void *);
+using SetTagForFrame = uint32_t(const sl::FrameToken &, const sl::ViewportHandle &, const sl::ResourceTag *, uint32_t, void *);
 using EvaluateFeature = uint32_t(uint32_t, const sl::FrameToken &, const sl::BaseStructure **, uint32_t, void *);
 using GetFeatureFunction = uint32_t(uint32_t, const char *, void *&);
 using SetMarker = uint32_t(uint32_t, const sl::FrameToken &);
 using ReflexSleep = uint32_t(const sl::FrameToken &);
-static std::atomic<ReflexSleep *> g_reflex_sleep{nullptr};
 using GetRawInputDataFn = UINT WINAPI(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using GetProcAddressFn = FARPROC(WINAPI *)(HMODULE, LPCSTR);
+static std::atomic<ReflexSleep *> g_reflex_sleep{nullptr};
 
 static SetConstants *g_set_constants = nullptr;
 static SetTag *g_set_tag = nullptr;
+static SetTagForFrame *g_set_tag_for_frame = nullptr;
 static EvaluateFeature *g_evaluate_feature = nullptr;
 static GetFeatureFunction *g_get_feature_function = nullptr;
 static SetMarker *g_reflex_set_marker = nullptr, *g_pcl_set_marker = nullptr;
 static GetRawInputDataFn *g_get_raw_input_data = nullptr;
+static std::atomic<GetProcAddressFn> g_get_proc_address{nullptr};
 
 static std::atomic<uint32_t> g_presenting{NO_FRAME};
 static std::atomic<uint32_t> g_latest_camera{NO_FRAME};
@@ -2580,13 +2584,13 @@ static void step_ahead(float step)
 	set_ahead(std::round((g_ahead_share.load()+step)*10)/10);
 }
 
-// A function of the game's is made to begin with a jump to one of the add-on's: its first `moved` bytes (whole
-// instructions that run the same anywhere, 14 to 16 of them) are copied, with a jump back to the rest behind them,
-// and `*copy` is that copy, for the add-on's function to call. False: the game's function is as it was.
+// A function is made to begin with a jump to one of the add-on's: its first `moved` bytes (whole instructions that
+// run the same anywhere, 12 to 32 of them) are copied, with a jump back to the rest behind them, and `*copy` is that
+// copy, for the add-on's function to call. False: the function is as it was.
 static bool divert(uint8_t *target, size_t moved, void *ours, void **copy)
 {
 	auto *const kept = static_cast<uint8_t *>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-	if (kept == nullptr || moved < 14 || moved > 16)
+	if (kept == nullptr || moved < 12 || moved > 32)
 		return false;
 	const uint8_t jump[6] = {0xFF, 0x25, 0, 0, 0, 0};
 	const void *const back = target + moved;
@@ -2594,10 +2598,22 @@ static bool divert(uint8_t *target, size_t moved, void *ours, void **copy)
 	memcpy(kept + moved, jump, 6);
 	memcpy(kept + moved + 6, &back, 8);
 	*copy = kept;
-	uint8_t begins[16];
+	uint8_t begins[32];
 	memset(begins, 0x90, sizeof(begins));
-	memcpy(begins, jump, 6);
-	memcpy(begins + 6, &ours, 8);
+	if (moved >= 14)
+	{
+		memcpy(begins, jump, 6);
+		memcpy(begins + 6, &ours, 8);
+	}
+	else
+	{
+		// (A shorter prefix: mov rax, ours; jmp rax. At an entry point RAX is not an input.)
+		begins[0] = 0x48;
+		begins[1] = 0xB8;
+		memcpy(begins + 2, &ours, 8);
+		begins[10] = 0xFF;
+		begins[11] = 0xE0;
+	}
 	// The other threads stand still meanwhile, and none of them is inside those instructions.
 	static HANDLE threads[1024];
 	int count = 0;
@@ -2842,7 +2858,7 @@ static uint32_t on_set_constants(const sl::Constants &c, const sl::FrameToken &t
 	return g_set_constants(c, token, viewport);
 }
 
-static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::ResourceTag *tags, uint32_t count, void *list)
+static void handle_tags(const sl::ResourceTag *tags, uint32_t count, void *list)
 {
 	for (uint32_t i = 0; tags != nullptr && i < count; i++)
 	{
@@ -2925,7 +2941,18 @@ static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::Resourc
 		g_depth_tag = tag;
 		LeaveCriticalSection(&g_lock);
 	}
+}
+
+static uint32_t on_set_tag(const sl::ViewportHandle &viewport, const sl::ResourceTag *tags, uint32_t count, void *list)
+{
+	handle_tags(tags, count, list);
 	return g_set_tag(viewport, tags, count, list);
+}
+
+static uint32_t on_set_tag_for_frame(const sl::FrameToken &frame, const sl::ViewportHandle &viewport, const sl::ResourceTag *tags, uint32_t count, void *list)
+{
+	handle_tags(tags, count, list);
+	return g_set_tag_for_frame(frame, viewport, tags, count, list);
 }
 
 static uint32_t on_evaluate_feature(uint32_t feature, const sl::FrameToken &token, const sl::BaseStructure **inputs, uint32_t count, void *list)
@@ -3349,8 +3376,250 @@ static UINT WINAPI on_others_get_raw_input_data(HRAWINPUT input, UINT command, L
 
 // --- Import table entries ----------------------------------------------------
 
+struct ImportHook
+{
+	const char *dll, *name;
+	void **real;
+	void *ours;
+};
+
+static const ImportHook g_imports[] = {
+	{"sl.interposer.dll", "slSetConstants", reinterpret_cast<void **>(&g_set_constants), reinterpret_cast<void *>(&on_set_constants)},
+	{"sl.interposer.dll", "slSetTag", reinterpret_cast<void **>(&g_set_tag), reinterpret_cast<void *>(&on_set_tag)},
+	{"sl.interposer.dll", "slSetTagForFrame", reinterpret_cast<void **>(&g_set_tag_for_frame), reinterpret_cast<void *>(&on_set_tag_for_frame)},
+	{"sl.interposer.dll", "slEvaluateFeature", reinterpret_cast<void **>(&g_evaluate_feature), reinterpret_cast<void *>(&on_evaluate_feature)},
+	{"sl.interposer.dll", "slGetFeatureFunction", reinterpret_cast<void **>(&g_get_feature_function), reinterpret_cast<void *>(&on_get_feature_function)},
+	{"sl.interposer.dll", "slIsFeatureSupported", reinterpret_cast<void **>(&g_is_feature_supported), reinterpret_cast<void *>(&on_is_feature_supported)},
+	{"sl.interposer.dll", "slIsFeatureLoaded", reinterpret_cast<void **>(&g_is_feature_loaded), reinterpret_cast<void *>(&on_is_feature_loaded)},
+	{"sl.interposer.dll", "slSetFeatureLoaded", reinterpret_cast<void **>(&g_set_feature_loaded), reinterpret_cast<void *>(&on_set_feature_loaded)},
+	{"sl.interposer.dll", "slPCLSetMarker", reinterpret_cast<void **>(&g_pcl_set_marker), reinterpret_cast<void *>(&on_pcl_set_marker)},
+	{"sl.interposer.dll", "slReflexSetMarker", reinterpret_cast<void **>(&g_reflex_set_marker), reinterpret_cast<void *>(&on_reflex_set_marker)},
+	{"USER32.dll", "GetRawInputData", reinterpret_cast<void **>(&g_get_raw_input_data), reinterpret_cast<void *>(&on_get_raw_input_data)},
+	{"USER32.dll", "RegisterRawInputDevices", reinterpret_cast<void **>(&g_register_raw_input_devices),
+		reinterpret_cast<void *>(&on_register_raw_input_devices)},
+};
+
+static bool is_streamline_module(HMODULE module)
+{
+	if (module == nullptr)
+		return false;
+	wchar_t path[MAX_PATH];
+	const DWORD count = GetModuleFileNameW(module, path, MAX_PATH);
+	if (count == 0 || count >= MAX_PATH)
+		return false;
+	const wchar_t *name = wcsrchr(path, L'\\');
+	name = name != nullptr ? name + 1 : path;
+	const size_t length = wcslen(name);
+	return length > 4 && _wcsnicmp(name, L"sl.", 3) == 0 && _wcsicmp(name + length - 4, L".dll") == 0;
+}
+
+static FARPROC streamline_dynamic_hook(const char *name, FARPROC address)
+{
+	static std::atomic<bool> said[sizeof(g_imports) / sizeof(g_imports[0])];
+	for (size_t i = 0; i < sizeof(g_imports) / sizeof(g_imports[0]); i++)
+	{
+		const ImportHook &hook = g_imports[i];
+		if (strcmp(name, hook.name) != 0)
+			continue;
+		if (address == reinterpret_cast<FARPROC>(hook.ours))
+			return address;
+		InterlockedCompareExchangePointer(reinterpret_cast<void *volatile *>(hook.real), reinterpret_cast<void *>(address), nullptr);
+		if (!said[i].exchange(true, std::memory_order_relaxed))
+		{
+			if (g_probe.load(std::memory_order_relaxed))
+				say("Frame Warp probe: Streamline hook %s resolved dynamically via GetProcAddress", hook.name);
+			else
+				say("Frame Warp: Streamline hook %s resolved dynamically via GetProcAddress", hook.name);
+		}
+		return reinterpret_cast<FARPROC>(hook.ours);
+	}
+	return address;
+}
+
+// Games that load Streamline dynamically resolve its exports with GetProcAddress instead of importing them.
+static FARPROC WINAPI on_get_proc_address(HMODULE module, LPCSTR name)
+{
+	const GetProcAddressFn real = g_get_proc_address.load(std::memory_order_acquire);
+	if (real == nullptr)
+		return nullptr;
+	const FARPROC address = real(module, name);
+	if (address == nullptr || name == nullptr || reinterpret_cast<uintptr_t>(name) < 0x10000u || !is_streamline_module(module))
+		return address;
+	return streamline_dynamic_hook(name, address);
+}
+
+// Length of whole instructions at `code`, enough to hold a jump, or 0 if one cannot be copied as-is.
+static size_t copyable_prologue(const uint8_t *code, size_t limit)
+{
+	size_t i = 0;
+	const auto take = [&](size_t n) {
+		if (i + n > limit)
+			return false;
+		i += n;
+		return true;
+	};
+	const auto modrm = [&]() -> bool {
+		if (i >= limit)
+			return false;
+		const uint8_t value = code[i++];
+		const uint8_t mod = value >> 6, rm = value & 7;
+		if (mod == 3)
+			return true;
+		if (rm == 4)
+		{
+			if (i >= limit)
+				return false;
+			const uint8_t sib = code[i++];
+			if (mod == 0 && (sib & 7) == 5)
+				return take(4);
+		}
+		if (mod == 0 && rm == 5)
+			return false;
+		if (mod == 1)
+			return take(1);
+		if (mod == 2)
+			return take(4);
+		return true;
+	};
+	while (i < limit)
+	{
+		unsigned rex = 0;
+		for (;;)
+		{
+			if (i >= limit)
+				return 0;
+			const uint8_t byte = code[i];
+			if (byte == 0x66 || byte == 0x67 || byte == 0xF0 || byte == 0xF2 || byte == 0xF3 || byte == 0x2E || byte == 0x36 ||
+				byte == 0x3E || byte == 0x26 || byte == 0x64 || byte == 0x65)
+			{
+				++i;
+				continue;
+			}
+			if (byte >= 0x40 && byte <= 0x4F)
+			{
+				rex = byte;
+				++i;
+				continue;
+			}
+			break;
+		}
+		if (i >= limit)
+			return 0;
+		const uint8_t op = code[i++];
+		bool ok = true;
+		if (op >= 0x50 && op <= 0x5F) {}
+		else if (op == 0x90 || op == 0x98 || op == 0x99 || op == 0x9C || op == 0x9D || op == 0xC9) {}
+		else if (op == 0x89 || op == 0x8B || op == 0x8D || op == 0x01 || op == 0x03 || op == 0x09 || op == 0x0B || op == 0x21 ||
+			op == 0x23 || op == 0x29 || op == 0x2B || op == 0x31 || op == 0x33 || op == 0x39 || op == 0x3B || op == 0x85 || op == 0x84 ||
+			op == 0x88 || op == 0x8A || op == 0x8C || op == 0x8E || op == 0x8F || op == 0xFE || op == 0xFF)
+			ok = modrm();
+		else if (op == 0x83)
+			ok = modrm() && take(1);
+		else if (op == 0x81 || op == 0xC7)
+			ok = modrm() && take(4);
+		else if (op == 0xC6)
+			ok = modrm() && take(1);
+		else if (op == 0x68)
+			ok = take(4);
+		else if (op == 0x6A)
+			ok = take(1);
+		else if (op >= 0xB8 && op <= 0xBF)
+			ok = take((rex & 8) != 0 ? 8 : 4);
+		else if (op == 0x0F)
+		{
+			if (i >= limit)
+				return 0;
+			const uint8_t second = code[i++];
+			if (second == 0x1F || second == 0x10 || second == 0x11 || second == 0x12 || second == 0x13 || second == 0x14 || second == 0x15 ||
+				second == 0x16 || second == 0x17 || second == 0x28 || second == 0x29 || second == 0x2A || second == 0x2C || second == 0x2E ||
+				second == 0x2F || (second >= 0x50 && second <= 0x5F) || second == 0x6E || second == 0x6F || second == 0x7E || second == 0x7F ||
+				second == 0xB6 || second == 0xB7 || second == 0xBC || second == 0xBD || second == 0xBE || second == 0xBF || second == 0xD6 ||
+				second == 0xEF)
+				ok = modrm();
+			else if (second == 0x05 || second == 0x31 || second == 0xA2)
+				ok = true;
+			else
+				return 0;
+		}
+		else
+			return 0;
+		if (!ok)
+			return 0;
+		if (i >= 12)
+			return i;
+	}
+	return 0;
+}
+
+// Games that resolved Streamline before the add-on loaded still call sl.interposer's exported function entries:
+// hook those exports in place. Calls go through the same callbacks as static imports.
+static void hook_streamline_exports()
+{
+	static bool said[sizeof(g_imports) / sizeof(g_imports[0])] = {};
+	const HMODULE module = GetModuleHandleW(L"sl.interposer.dll");
+	if (module == nullptr)
+		return;
+	const auto base = reinterpret_cast<const uint8_t *>(module);
+	const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return;
+	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE)
+		return;
+	const IMAGE_DATA_DIRECTORY &directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+	if (directory.VirtualAddress == 0 || directory.Size == 0)
+		return;
+	const auto exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY *>(base + directory.VirtualAddress);
+	const auto names = reinterpret_cast<const DWORD *>(base + exports->AddressOfNames);
+	const auto ordinals = reinterpret_cast<const WORD *>(base + exports->AddressOfNameOrdinals);
+	const auto functions = reinterpret_cast<const DWORD *>(base + exports->AddressOfFunctions);
+	for (DWORD i = 0; i < exports->NumberOfNames; i++)
+	{
+		const char *const name = reinterpret_cast<const char *>(base + names[i]);
+		for (size_t j = 0; j < sizeof(g_imports) / sizeof(g_imports[0]); j++)
+		{
+			const ImportHook &hook = g_imports[j];
+			if (strcmp(hook.dll, "sl.interposer.dll") != 0 || strcmp(name, hook.name) != 0)
+				continue;
+			if (hook.real == nullptr || *hook.real != nullptr)
+				continue;
+			const DWORD rva = functions[ordinals[i]];
+			if (rva == 0 || rva >= nt->OptionalHeader.SizeOfImage || nt->OptionalHeader.SizeOfImage - rva < 32)
+				continue;
+			uint8_t *const target = const_cast<uint8_t *>(base + rva);
+			const size_t moved = copyable_prologue(target, 32);
+			if (moved < 12)
+			{
+				if (g_probe.load(std::memory_order_relaxed) && !said[j])
+				{
+					said[j] = true;
+					say("Frame Warp probe: Streamline export %s has no copyable prologue", hook.name);
+				}
+				continue;
+			}
+			void *original = nullptr;
+			if (!divert(target, moved, hook.ours, &original))
+			{
+				if (!said[j])
+				{
+					said[j] = true;
+					say("Frame Warp: could not hook Streamline export %s", hook.name);
+				}
+				continue;
+			}
+			InterlockedCompareExchangePointer(reinterpret_cast<void *volatile *>(hook.real), original, nullptr);
+			said[j] = true;
+			if (g_probe.load(std::memory_order_relaxed))
+				say("Frame Warp probe: Streamline export %s hooked in sl.interposer.dll (RVA 0x%X)", hook.name, rva);
+			else
+				say("Frame Warp: Streamline export %s hooked in sl.interposer.dll (RVA 0x%X)", hook.name, rva);
+		}
+	}
+}
+
 // Points `module`'s import of `name` from `dll` at `ours` (null: at nothing
-// new); what it pointed at before, or null if there is no such import.
+// new; dll null: from any DLL); what it pointed at before, or null if there
+// is no such import.
 static void *redirect(HMODULE module, const char *dll, const char *name, void *ours)
 {
 	const auto base = reinterpret_cast<uint8_t *>(module);
@@ -3363,7 +3632,7 @@ static void *redirect(HMODULE module, const char *dll, const char *name, void *o
 		return nullptr;
 	for (auto imports = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + directory.VirtualAddress); imports->Name != 0; imports++)
 	{
-		if (_stricmp(reinterpret_cast<const char *>(base + imports->Name), dll) != 0 || imports->OriginalFirstThunk == 0)
+		if (imports->OriginalFirstThunk == 0 || (dll != nullptr && _stricmp(reinterpret_cast<const char *>(base + imports->Name), dll) != 0))
 			continue;
 		auto names = reinterpret_cast<const IMAGE_THUNK_DATA *>(base + imports->OriginalFirstThunk);
 		auto slots = reinterpret_cast<IMAGE_THUNK_DATA *>(base + imports->FirstThunk);
@@ -3395,26 +3664,7 @@ static void redirect_all()
 {
 	std::lock_guard<std::mutex> hold(g_redirect_lock);
 	const HMODULE game = GetModuleHandleW(nullptr);
-	const struct
-	{
-		const char *dll, *name;
-		void **real;
-		void *ours;
-	} imports[] = {
-		{"sl.interposer.dll", "slSetConstants", reinterpret_cast<void **>(&g_set_constants), reinterpret_cast<void *>(&on_set_constants)},
-		{"sl.interposer.dll", "slSetTag", reinterpret_cast<void **>(&g_set_tag), reinterpret_cast<void *>(&on_set_tag)},
-		{"sl.interposer.dll", "slEvaluateFeature", reinterpret_cast<void **>(&g_evaluate_feature), reinterpret_cast<void *>(&on_evaluate_feature)},
-		{"sl.interposer.dll", "slGetFeatureFunction", reinterpret_cast<void **>(&g_get_feature_function), reinterpret_cast<void *>(&on_get_feature_function)},
-		{"sl.interposer.dll", "slIsFeatureSupported", reinterpret_cast<void **>(&g_is_feature_supported), reinterpret_cast<void *>(&on_is_feature_supported)},
-		{"sl.interposer.dll", "slIsFeatureLoaded", reinterpret_cast<void **>(&g_is_feature_loaded), reinterpret_cast<void *>(&on_is_feature_loaded)},
-		{"sl.interposer.dll", "slSetFeatureLoaded", reinterpret_cast<void **>(&g_set_feature_loaded), reinterpret_cast<void *>(&on_set_feature_loaded)},
-		{"sl.interposer.dll", "slPCLSetMarker", reinterpret_cast<void **>(&g_pcl_set_marker), reinterpret_cast<void *>(&on_pcl_set_marker)},
-		{"sl.interposer.dll", "slReflexSetMarker", reinterpret_cast<void **>(&g_reflex_set_marker), reinterpret_cast<void *>(&on_reflex_set_marker)},
-		{"USER32.dll", "GetRawInputData", reinterpret_cast<void **>(&g_get_raw_input_data), reinterpret_cast<void *>(&on_get_raw_input_data)},
-		{"USER32.dll", "RegisterRawInputDevices", reinterpret_cast<void **>(&g_register_raw_input_devices),
-			reinterpret_cast<void *>(&on_register_raw_input_devices)},
-	};
-	constexpr size_t IMPORT_COUNT = sizeof(imports) / sizeof(imports[0]);
+	constexpr size_t IMPORT_COUNT = sizeof(g_imports) / sizeof(g_imports[0]);
 	// The real functions are known before any entry points at ours: another thread may be calling.
 	const auto patch_one = [&](HMODULE module, const auto &import) {
 		void *before = redirect(module, import.dll, import.name, nullptr);
@@ -3429,6 +3679,20 @@ static void redirect_all()
 		return true;
 	};
 	static bool ever_found[IMPORT_COUNT] = {}, ever_missing[IMPORT_COUNT] = {};
+	static bool ever_proc = false, said_proc = false;
+	const auto patch_get_proc_address = [&](HMODULE module) {
+		void *before = redirect(module, nullptr, "GetProcAddress", nullptr);
+		if (before == nullptr)
+			return false;
+		void *const ours = reinterpret_cast<void *>(&on_get_proc_address);
+		if (before != ours)
+		{
+			if (g_get_proc_address.load(std::memory_order_acquire) == nullptr)
+				g_get_proc_address.store(reinterpret_cast<GetProcAddressFn>(before), std::memory_order_release);
+			redirect(module, nullptr, "GetProcAddress", ours);
+		}
+		return true;
+	};
 	const auto patch_module = [&](HMODULE module, const wchar_t *module_name) {
 		if (module == nullptr || module == g_module || module == g_reshade_module || g_redirected_modules.count(reinterpret_cast<uintptr_t>(module)) != 0)
 			return;
@@ -3438,7 +3702,7 @@ static void redirect_all()
 		char matched[256] = "";
 		for (size_t i = 0; i < IMPORT_COUNT; i++)
 		{
-			const auto &import = imports[i];
+			const auto &import = g_imports[i];
 			bool found = false;
 			if (tweaks && strcmp(import.name, "GetRawInputData") == 0)
 			{
@@ -3471,6 +3735,8 @@ static void redirect_all()
 			else if (!ever_found[i])
 				ever_missing[i] = true;
 		}
+		if (patch_get_proc_address(module))
+			ever_proc = true;
 		if (matched[0] != 0)
 			say("Frame Warp probe: module %ls imports %s", module_name != nullptr ? module_name : L"<main>", matched);
 	};
@@ -3493,6 +3759,12 @@ static void redirect_all()
 	static bool said_once = false;
 	uint32_t state = 0;
 	found[0] = missing[0] = 0;
+	const auto found_named = [&](const char *name) {
+		for (size_t j = 0; j < IMPORT_COUNT; j++)
+			if (strcmp(g_imports[j].name, name) == 0)
+				return ever_found[j];
+		return false;
+	};
 	for (size_t i = 0; i < IMPORT_COUNT; i++)
 	{
 		char *list = ever_found[i] ? found : missing;
@@ -3500,8 +3772,12 @@ static void redirect_all()
 			state |= 1u << i;
 		if (ever_found[i] || ever_missing[i])
 		{
+			if (!ever_found[i] &&
+				((strcmp(g_imports[i].name, "slSetTag") == 0 && found_named("slSetTagForFrame")) ||
+				 (strcmp(g_imports[i].name, "slSetTagForFrame") == 0 && found_named("slSetTag"))))
+				continue;
 			strcat_s(list, 512, list[0] != 0 ? ", " : "");
-			strcat_s(list, 512, imports[i].name);
+			strcat_s(list, 512, g_imports[i].name);
 		}
 	}
 	if (!said_once || said_state != state)
@@ -3515,6 +3791,15 @@ static void redirect_all()
 			say("Frame Warp: the loaded modules' calls now pass through the add-on: %s%s%s", found[0] != 0 ? found : "none",
 				missing[0] != 0 ? "; not imported by any loaded module (no warp without them): " : "", missing);
 	}
+	if (ever_proc && !said_proc)
+	{
+		said_proc = true;
+		if (g_probe.load(std::memory_order_relaxed))
+			say("Frame Warp probe: GetProcAddress calls now pass through the add-on: dynamic Streamline symbols can be resolved");
+		else
+			say("Frame Warp: GetProcAddress calls now pass through the add-on: dynamic Streamline symbols can be resolved");
+	}
+	hook_streamline_exports();
 	// (For the record only: the game's reads of an Xbox pad.)
 	for (const char *dll : {"xinput9_1_0.dll", "xinput1_4.dll", "xinput1_3.dll"})
 	{
